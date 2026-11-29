@@ -152,7 +152,7 @@ clodfa/
 ├── sdk/           # petits SDK par langage (déclaration requires/provides/cost)
 ├── examples/      # exemples de pipelines
 ├── docs/
-├── LICENSE        # Apache-2.0 ou MIT
+├── LICENSE        # MIT
 └── README.md
 ```
 

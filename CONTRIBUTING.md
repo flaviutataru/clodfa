@@ -34,4 +34,4 @@ Read [`README.md`](README.md), then the design in [`docs/PROJECT.md`](docs/PROJE
 
 Open an issue with steps to reproduce (for bugs) or the problem you want to solve (for ideas). For security issues, see [SECURITY.md](SECURITY.md).
 
-By contributing, you agree that your contributions are licensed under the Apache-2.0 license.
+By contributing, you agree that your contributions are licensed under the MIT license.

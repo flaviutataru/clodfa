@@ -138,4 +138,4 @@ Contributions are very welcome, especially on the shield, caching and the Rust f
 
 ## License
 
-[Apache-2.0](LICENSE)
+[MIT](LICENSE)

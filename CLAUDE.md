@@ -52,7 +52,7 @@ python -m core optimize examples/shield_pipeline.yaml
 - Never cache or snapshot pages tied to a logged-in user, carts, forms.
 - Python is the reference implementation and control plane; the hot path will be Rust + eBPF/XDP
   + io_uring, thread-per-core.
-- One repo, one core, modules in folders. License Apache-2.0.
+- One repo, one core, modules in folders. License MIT.
 
 ## Next steps (from docs/PROJECT.md §14)
 
