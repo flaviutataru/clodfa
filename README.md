@@ -6,7 +6,7 @@
 
 Open source · Self-hosted · Modular · Free
 
-[Why](#why-clodfa) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Contributing](#contributing)
+[Why](#why-clodfa) · [How it works](#how-it-works) · [Goals vs Nginx](#goals-vs-nginx-targets-not-measurements) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Contributing](#contributing)
 
 </div>
 
@@ -116,6 +116,22 @@ elif d.action is Action.TINY:
 
 Clodfa defends at the application layer (HTTP floods, abusive bots, scraping) and against modest network floods. No single self-hosted server can absorb a volumetric attack that saturates its uplink: for that you still need protection from your hosting provider or upstream network. Keep your origin server firewalled so that only Clodfa can reach it.
 
+## Goals vs Nginx (targets, not measurements)
+
+What the future Rust server should achieve to be worth switching to. Nothing here is measured yet; the real comparison will be run on identical machines with published scripts.
+
+| Scenario | Nginx | Clodfa target |
+|---|---|---|
+| Static files | baseline | match (±10%) |
+| Cache hit, dynamic page | Nginx + `proxy_cache` | match or slightly better |
+| 1,000 visitors hit a page that just expired | up to 1,000 backend requests | **1** |
+| Backend down or overloaded | errors | **> 95%** of page views still answered |
+| HTTP flood from a botnet | degrades sharply | **> 90%** of real visitors served |
+| Flood of new attacking sources | depends on config | memory stays **flat** |
+| From install to protected site | manual configuration | **< 5 minutes** |
+
+We won't claim to beat Nginx on raw static speed, or to survive a flood that saturates the network link. Method and details: [`docs/BENCHMARK_TARGETS.md`](docs/BENCHMARK_TARGETS.md).
+
 ## Performance (reference implementation)
 
 The Python code is the reference implementation; the production server will be written in **Rust** (near-C speed with memory safety, which matters for software that faces attackers), with eBPF/XDP and io_uring.
@@ -126,7 +142,7 @@ The Python code is the reference implementation; the production server will be w
 | Shield decisions, flood of new sources | ~16,000 / s, no trust state created |
 | IP parsing (cached) | ~0.2 µs |
 
-Reproduce with `python bench/bench.py`. Goals for the future Rust server, compared with Nginx, are in [`docs/BENCHMARK_TARGETS.md`](docs/BENCHMARK_TARGETS.md) (targets, not measurements).
+Reproduce with `python bench/bench.py`.
 
 ## Roadmap
 
