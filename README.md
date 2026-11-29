@@ -148,7 +148,7 @@ Reproduce with `python bench/bench.py`.
 
 - [x] Core pipeline engine and optimizer
 - [x] Shield: trust store, rate limiter, proof-of-work challenge, evidence log, tiny 503
-- [ ] Proof of concept of the page-learning engine (the riskiest idea, tested first)
+- [ ] Proof of concept of the page-learning engine (the riskiest idea, tested first) — [plan](docs/POC_PLAN.md)
 - [ ] Nginx / HAProxy config generator to protect a real server
 - [ ] Trust as a score (rises slowly, falls fast) with a trust circuit breaker for coordinated attacks
 - [ ] Hierarchical limits for IPv6 (/64, /56, /48), verified crawlers (Googlebot etc.), connection-level limits

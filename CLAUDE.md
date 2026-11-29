@@ -71,7 +71,8 @@ python -m core optimize examples/shield_pipeline.yaml
 
 ## Next steps (from docs/PROJECT.md §14 and §20)
 
-0. FIRST: proof of concept of the page-learning engine (§20) — the riskiest, unproven part.
+0. FIRST: proof of concept of the page-learning engine — plan in docs/POC_PLAN.md (test site with
+   labelled zones, learner, scorecard vs a standard cache, then WordPress; stop criteria included).
 1. Nginx/HAProxy config generator so the shield can protect a real server.
 2. Signing shield: HMAC fingerprint on every request it passes; internal parts reject unsigned
    requests; key rotation.
