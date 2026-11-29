@@ -1,0 +1,50 @@
+# Example: the shield as a Clodfa early-exit pipeline.
+# cost = measured load per request (here: microseconds); exit_rate = share of requests decided here.
+# The declared order is valid but naive (heavy check early): run `python -m core optimize` to see.
+
+inputs: [src_ip, raw_request]
+
+stages:
+  - name: normalize_ip
+    requires: [src_ip]
+    provides: [client_key]   # IPv4 address or IPv6 /64
+    cost: 1
+    exit_rate: 0.0
+    accepts_parents: ["*"]
+
+  - name: parse_request
+    requires: [raw_request]
+    provides: [method, path, headers]
+    cost: 15
+    exit_rate: 0.01          # malformed requests dropped here
+
+  - name: deep_inspection
+    requires: [method, path, headers, client_key]
+    provides: [verdict]
+    cost: 400
+    exit_rate: 0.30
+    accepts_children: [challenge, rate_limit]
+
+  - name: rate_limit
+    requires: [client_key]
+    provides: [rate_checked]
+    cost: 5
+    exit_rate: 0.20
+
+  - name: challenge
+    requires: [client_key, headers]
+    provides: [challenge_passed]
+    cost: 60
+    exit_rate: 0.50          # light proof-of-work for browsers on first contact
+
+  - name: banlist
+    requires: [client_key]
+    provides: [ban_checked]
+    cost: 2
+    exit_rate: 0.40          # during an attack, most flood traffic is already banned
+
+  - name: trusted_fast_path
+    requires: [client_key]
+    provides: [trust_checked]
+    cost: 2
+    exit_rate: 0.25          # trusted clients go straight to the main server
