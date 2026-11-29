@@ -428,3 +428,31 @@ Trois relectures séparées, sur trois modèles différents : architecture et s�
 
 ### 21.3 Ce que la revue juge clairement juste
 Défendre sans jamais riposter ; signalements en brouillon relus par un humain ; puzzles sans état et tables plafonnées ; prouver d'abord la partie la plus risquée ; Rust pour le cœur exposé ; administration locale par défaut.
+
+---
+
+## 22. La confiance : un score, jamais un passe-droit
+
+Toute la vitesse du bouclier repose sur la confiance : les visiteurs de confiance sautent les vérifications. C'est donc aussi la première cible d'un attaquant patient : faire naviguer un botnet poliment pendant une semaine, gagner la confiance, puis frapper avec tout d'un coup, par la voie rapide.
+
+Règle : **la confiance rend les choses moins chères, jamais aveugles.**
+
+### 22.1 Un score qui monte lentement
+- La confiance n'est plus un interrupteur oui/non mais un **score** (par exemple de 0 à 100) par groupe d'adresses (IPv4 ou IPv6 /64).
+- Il **monte lentement** avec une bonne activité réelle : puzzle résolu, visites sur des jours différents, comportement normal (pages vues, rythme humain). Chaque jour ne peut ajouter qu'un petit montant, donc impossible de le gonfler vite.
+- Il **descend vite** : un dépassement de limite fait perdre beaucoup de points, un abus le remet à zéro (avec bannissement).
+- Il **s'érode** avec l'inactivité : un client disparu depuis des semaines redescend.
+- Les avantages sont **progressifs** : un score moyen donne une limite plus large et moins de puzzles ; seul un score élevé donne la voie rapide.
+
+### 22.2 Même la confiance a une limite de débit
+- Un client de confiance a une **limite plus haute**, jamais aucune limite. Cette vérification coûte presque rien (un compteur en mémoire).
+- *Déjà dans le code actuel : la limite de débit passe avant la voie rapide, et l'exemple de pipeline l'impose (`trusted_fast_path` requiert `rate_checked`).*
+
+### 22.3 Le disjoncteur de confiance
+- Le bouclier surveille le trafic de confiance **dans son ensemble** et apprend son rythme normal (par heure et par jour de la semaine).
+- Si ce trafic monte soudain très au-dessus de la normale (par exemple 5 fois), c'est le signe que des comptes de confiance ont été « élevés » pour une attaque : le **disjoncteur** saute et **tout le monde repasse par les vérifications normales** (puzzle, filtrage) jusqu'au retour au calme. Les vrais visiteurs ne perdent qu'un peu de vitesse ; l'attaquant perd sa voie rapide.
+- Il se réarme progressivement (par paliers) pour ne pas osciller, et chaque déclenchement est journalisé et visible dans l'interface d'administration.
+- Le seuil ne doit pas être appris pendant une attaque (référence empoisonnée) : la référence se calcule sur des périodes calmes, et l'auto-optimisation ne la modifie pas seule.
+
+### 22.4 Ce qui ne change pas
+Confiance gagnée lentement, retirée instantanément ; les clients non-navigateurs ne gagnent jamais la confiance par eux-mêmes ; un bannissement l'emporte toujours sur la confiance.

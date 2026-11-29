@@ -47,7 +47,10 @@ python -m core optimize examples/shield_pipeline.yaml
   "busy", not "gone"); `block_mode: drop` is the alternative. Not an empty `200` page.
 - Abuse reports are **drafts only**, reviewed and sent by a human.
 - Unknown clients must cost no memory; every per-client table is capped (LRU).
-- Trust: earned after 7 days, revoked instantly; strikes decay (`strike_window`).
+- Trust: earned after 7 days, revoked instantly; strikes decay (`strike_window`). Planned (PROJECT.md §22):
+  trust becomes a slowly rising, fast-falling score with graduated benefits; trusted clients keep a
+  (higher) rate limit; a trust circuit breaker sends everyone back to normal checks when trusted
+  traffic spikes far above its learned calm-period baseline.
 - Privacy: stats and self-tuning work on aggregates only, no personal data, no cookies for
   tracking (the shield's pass cookie is functional, not tracking). Each install keeps its own
   private search index.
