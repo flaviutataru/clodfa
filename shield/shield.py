@@ -56,8 +56,10 @@ class Decision:
 class ShieldConfig:
     rate: float = 10.0            # requests/second per client key
     burst: float = 40.0
-    strikes_before_ban: int = 3   # rate-limit hits within strike_window before a ban
+    strikes_before_ban: int = 3   # strikes within strike_window before a ban
     strike_window: float = 600.0  # strikes older than this are forgotten
+    strike_cooldown: float = 10.0 # at most one strike per this many seconds: a burst (one heavy
+                                  # page load with many assets) counts once, not 60 times
     challenge_browsers: bool = True
     difficulty: int = 16
     pass_ttl: float = 24 * 3600
@@ -75,12 +77,15 @@ class Shield:
         self.limiter = RateLimiter(config.rate, config.burst, clock=clock, max_keys=config.max_tracked)
         self.challenger = Challenger(difficulty=config.difficulty, clock=clock)
         self.evidence = EvidenceLog(clock=clock, max_incidents=config.max_tracked // 5)
-        self._strikes: "OrderedDict[str, list[float]]" = OrderedDict()  # key -> [count, window_start]
+        self._strikes: "OrderedDict[str, list[float]]" = OrderedDict()
         self._block = Action.TINY if config.block_mode == "tiny" else Action.DROP
 
     def decide(self, addr: str, method: str = "GET", path: str = "/", is_browser: bool = True,
                challenge_token: str = "", nonce: str = "", pass_cookie: str = "") -> Decision:
-        key = client_key(addr)  # parsed once
+        try:
+            key = client_key(addr)  # parsed once
+        except ValueError:
+            return Decision(self._block, "invalid client address")
 
         route = self.trust.route_key(key)
         if route is Route.DROP:
@@ -95,28 +100,34 @@ class Shield:
 
         if self.config.challenge_browsers and is_browser:
             if pass_cookie and self.challenger.verify_pass(key, pass_cookie):
-                pass
-            elif challenge_token and self.challenger.verify_key(key, challenge_token, nonce):
+                self.trust.mark_good_key(key)  # proven browser: start or keep the trust clock
+                return Decision(Action.SCRUB, "valid pass")
+            if challenge_token and self.challenger.verify_key(key, challenge_token, nonce):
                 self.trust.mark_good_key(key)
                 return Decision(Action.SCRUB, "challenge solved",
                                 pass_token=self.challenger.issue_pass(key, self.config.pass_ttl))
-            else:
-                return Decision(Action.CHALLENGE, "first contact", self.challenger.issue_key(key))
+            return Decision(Action.CHALLENGE, "first contact", self.challenger.issue_key(key))
 
-        self.trust.mark_good_key(key)  # passed every check: start or keep the 7-day clock
-        return Decision(Action.SCRUB, "new or unverified")
+        # Non-browser clients (APIs, bots, crawlers) can't solve the puzzle. `is_browser` comes from
+        # the request and can be faked, so these clients never earn trust here: they always go
+        # through scrubbing and the rate limit. Verified crawlers (reverse DNS / published ranges)
+        # are a planned separate check.
+        return Decision(Action.SCRUB, "unverified client")
 
     def _strike(self, key: str, method: str, path: str) -> Decision:
         now = self.clock()
         self.evidence.record_key(key, "rate_limit", method, path)
-        s = self._strikes.get(key)
+        s = self._strikes.get(key)  # [count, window_start, last_strike]
         if s is None or now - s[1] > self.config.strike_window:
-            s = [0, now]
+            s = [0, now, -1e18]
             self._strikes[key] = s
             if len(self._strikes) > self.config.max_tracked:
                 self._strikes.popitem(last=False)
         else:
             self._strikes.move_to_end(key)
+        if now - s[2] < self.config.strike_cooldown:
+            return Decision(self._block, "rate limited")  # same burst: no extra strike
+        s[2] = now
         s[0] += 1
         if s[0] >= self.config.strikes_before_ban:
             del self._strikes[key]

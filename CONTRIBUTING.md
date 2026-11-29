@@ -7,19 +7,20 @@ Thanks for your interest! Clodfa is at an early stage, so it's a great time to s
 ```bash
 git clone https://github.com/flaviutataru/clodfa.git
 cd clodfa
-pip install pyyaml
+pip install pyyaml   # required for YAML pipelines and the test suite
 python -m unittest discover -s tests -t .
 ```
 
-Read [`README.md`](README.md), then the design in [`docs/PROJECT.md`](docs/PROJECT.md) (French; an English translation is a welcome contribution).
+Read [`README.md`](README.md), [`CLAUDE.md`](CLAUDE.md) (a compact technical handoff, useful for humans too), then the design in [`docs/PROJECT.md`](docs/PROJECT.md) (French; an English translation is a welcome contribution).
 
 ## Good first areas
 
 - Nginx / HAProxy config generator for the shield
 - English translation of the design document
 - More tests and benchmarks for `core` and `shield`
+- Any open question in [`docs/PROJECT.md` §21](docs/PROJECT.md)
 - The `static` module (layered cache, request coalescing)
-- Prototyping the Rust fast path
+- Starting the Rust core (no Rust code yet: propose a Cargo workspace layout in an issue first)
 
 ## Guidelines
 

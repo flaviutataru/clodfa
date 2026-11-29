@@ -7,6 +7,7 @@ a human reviews and sends them. Source addresses can be spoofed, so drafts say s
 
 from __future__ import annotations
 
+import re
 import time
 from collections import Counter, OrderedDict
 from itertools import islice
@@ -24,6 +25,15 @@ class _Incident:
     count: int = 0
     reasons: Counter = field(default_factory=Counter)
     samples: list = field(default_factory=list)  # (timestamp, method, path) — no bodies, no cookies
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _clean(text: str, limit: int) -> str:
+    """Attacker-controlled text: cut it and strip control characters, so a path containing a
+    newline can't inject forged lines into a report draft."""
+    return _CTRL.sub("?", str(text)[:limit])
 
 
 class EvidenceLog:
@@ -51,9 +61,9 @@ class EvidenceLog:
             self._incidents.move_to_end(key)
         inc.last = now
         inc.count += 1
-        inc.reasons[reason] += 1
+        inc.reasons[_clean(reason, 40)] += 1
         if len(inc.samples) < self.max_samples:
-            inc.samples.append((now, method, path[:200]))
+            inc.samples.append((now, _clean(method, 16), _clean(path, 200)))
 
     def top(self, n: int = 10) -> list[tuple[str, int]]:
         return sorted(((k, i.count) for k, i in self._incidents.items()), key=lambda x: -x[1])[:n]
@@ -82,7 +92,7 @@ class EvidenceLog:
         lines += [
             "",
             "The source address may be spoofed or belong to a compromised machine.",
-            "We ask you to check it and take appropriate action. We have only dropped this traffic.",
+            "We ask you to check it and take appropriate action. We have only blocked this traffic.",
             "",
             "Regards,",
             "",

@@ -34,7 +34,7 @@ Goal: let people who build decentralized systems use Clodfa as their edge, witho
 
 - An end-to-end encrypted IPv6 overlay: each node derives its address from its key, and traffic routes across peers over any link.
 - `yggstack` runs it in userspace, so Clodfa can listen on a Yggdrasil address without root or a TUN device.
-- Good match for your mesh ideas (BlueRelay): a Clodfa node on a mesh can serve sites with no ISP or DNS involved.
+- A Clodfa node on a mesh can serve sites with no ISP or DNS involved (useful for community and emergency networks).
 - Shield note: Yggdrasil addresses are tied to keys and cheap to generate, so group and rate-limit by peer link, not only by address.
 
 ## 4. Nostr relay

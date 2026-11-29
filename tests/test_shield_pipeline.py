@@ -14,6 +14,18 @@ class FakeClock:
 
 
 class RateLimiterTests(unittest.TestCase):
+    def test_clock_going_backwards_does_not_block(self):
+        c = FakeClock()
+        rl = RateLimiter(rate=1, burst=2, clock=c)
+        rl.allow("192.0.2.1")
+        c.t -= 50
+        self.assertTrue(rl.allow("192.0.2.1"))
+
+    def test_non_finite_settings_rejected(self):
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                RateLimiter(rate=bad, burst=1)
+
     def test_burst_then_refill(self):
         c = FakeClock()
         rl = RateLimiter(rate=1, burst=3, clock=c)
@@ -38,6 +50,21 @@ class ChallengeTests(unittest.TestCase):
         tok = ch.issue("192.0.2.1")
         self.assertFalse(ch.verify("192.0.2.2", tok, solve(tok)))
 
+    def test_non_canonical_token_variant_rejected(self):
+        ch = Challenger(difficulty=8, clock=FakeClock())
+        tok = ch.issue("192.0.2.1")
+        n = solve(tok)
+        self.assertTrue(ch.verify("192.0.2.1", tok, n))
+        variant = "0" + tok                     # same signed values, different string
+        self.assertFalse(ch.verify("192.0.2.1", variant, solve(variant)))
+
+    def test_replay_table_is_bounded(self):
+        ch = Challenger(difficulty=1, clock=FakeClock(), max_used=50)
+        for _ in range(200):
+            tok = ch.issue("192.0.2.1")
+            ch.verify("192.0.2.1", tok, solve(tok))
+        self.assertLessEqual(len(ch._used), 50)
+
     def test_no_replay_and_expiry(self):
         c = FakeClock()
         ch = Challenger(difficulty=8, ttl=10, clock=c)
@@ -60,6 +87,21 @@ class ChallengeTests(unittest.TestCase):
 
 
 class ShieldTests(unittest.TestCase):
+    def become_trusted(self, addr):
+        """Visit on 4 distinct days over 9 days, solving the puzzle whenever the daily pass expired."""
+        for _ in range(4):
+            d = self.s.decide(addr)
+            if d.action is Action.CHALLENGE:
+                self.s.decide(addr, challenge_token=d.challenge_token, nonce=solve(d.challenge_token))
+            self.c.t += 3 * DAY
+
+    def flood(self, addr, bursts=3, **kw):
+        """Several bursts, more than strike_cooldown apart."""
+        for _ in range(bursts):
+            for _ in range(10):
+                self.s.decide(addr, **kw)
+            self.c.t += 11
+
     def setUp(self):
         self.c = FakeClock()
         self.s = Shield(ShieldConfig(rate=1, burst=2, strikes_before_ban=2, difficulty=8), clock=self.c)
@@ -119,23 +161,42 @@ class ShieldTests(unittest.TestCase):
         self.assertIs(self.s.decide("192.0.2.5", is_browser=False).action, Action.SCRUB)
 
     def test_trusted_goes_direct(self):
-        self.s.decide("192.0.2.1", is_browser=False)
-        self.c.t += 7 * DAY
+        self.become_trusted("192.0.2.1")
         self.assertIs(self.s.decide("192.0.2.1").action, Action.DIRECT)
 
+    def test_non_browser_never_becomes_trusted(self):
+        for _ in range(5):
+            self.s.decide("192.0.2.8", is_browser=False)
+            self.c.t += 3 * DAY
+        self.assertIs(self.s.decide("192.0.2.8", is_browser=False).action, Action.SCRUB)
+        self.assertEqual(len(self.s.trust), 0)
+
+    def test_one_heavy_page_load_is_one_strike(self):
+        for _ in range(60):                    # 60 assets at once
+            self.s.decide("192.0.2.12", is_browser=False)
+        self.c.t += 1
+        self.assertNotEqual(self.s.decide("192.0.2.12", is_browser=False).reason, "banned")
+
+    def test_invalid_address_does_not_crash(self):
+        for bad in ("", "1.2.3.4:80", "[::1]", "not-an-ip", " 1.2.3.4"):
+            self.assertIs(self.s.decide(bad).action, Action.TINY)
+
+    def test_garbage_tokens_do_not_crash(self):
+        for tok in ("99999.ab.é", "é", "1.2.3.é", "a" * 10000, "1.2", "....", "\n"):
+            d = self.s.decide("192.0.2.1", challenge_token=tok, nonce="1", pass_cookie=tok)
+            self.assertIs(d.action, Action.CHALLENGE)
+            self.c.t += 2
+
     def test_flood_gets_banned_and_evidence_kept(self):
-        actions = [self.s.decide("198.51.100.7", is_browser=False).action for _ in range(6)]
-        self.assertIn(Action.TINY, actions)
+        self.flood("198.51.100.7", is_browser=False)
         self.assertEqual(self.s.decide("198.51.100.7", is_browser=False).reason, "banned")
         report = self.s.evidence.draft_report("198.51.100.7", "example.com")
         self.assertIn("DRAFT", report)
         self.assertIn("may be spoofed", report)
 
     def test_trusted_client_loses_trust_on_abuse(self):
-        self.s.decide("192.0.2.9", is_browser=False)
-        self.c.t += 8 * DAY
-        for _ in range(10):
-            self.s.decide("192.0.2.9")
+        self.become_trusted("192.0.2.9")
+        self.flood("192.0.2.9")
         d = self.s.decide("192.0.2.9")
         self.assertIs(d.action, Action.TINY)
         self.assertEqual(d.reason, "banned")
@@ -149,6 +210,13 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(ev.top(1), [("192.0.2.1", 2)])
         with self.assertRaises(KeyError):
             ev.draft_report("203.0.113.1", "example.com")
+
+    def test_report_cannot_be_injected(self):
+        ev = EvidenceLog(clock=FakeClock())
+        ev.record("192.0.2.1", "rate_limit", "G" * 100000, "/x\nSubject: fake\r\n")
+        report = ev.draft_report("192.0.2.1", "example.com")
+        self.assertNotIn("\nSubject: fake", report)
+        self.assertLess(len(report), 2000)
 
 
 if __name__ == "__main__":

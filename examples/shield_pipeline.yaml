@@ -44,7 +44,7 @@ stages:
     exit_rate: 0.40          # during an attack, most flood traffic is already banned
 
   - name: trusted_fast_path
-    requires: [client_key]
+    requires: [client_key, rate_checked]   # security order: even trusted clients are rate limited
     provides: [trust_checked]
     cost: 2
     exit_rate: 0.25          # trusted clients go straight to the main server

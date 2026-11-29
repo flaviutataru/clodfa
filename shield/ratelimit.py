@@ -6,6 +6,7 @@ dropped in O(1), so a flood of new sources never triggers a big scan or sort.
 
 from __future__ import annotations
 
+import math
 import time
 from collections import OrderedDict
 from typing import Callable
@@ -16,9 +17,9 @@ from .trust import client_key
 class RateLimiter:
     """Allows `rate` requests per second on average, with bursts up to `burst`."""
 
-    def __init__(self, rate: float, burst: float, clock: Callable[[], float] = time.time, max_keys: int = 1_000_000):
-        if rate <= 0 or burst <= 0:
-            raise ValueError("rate and burst must be > 0")
+    def __init__(self, rate: float, burst: float, clock: Callable[[], float] = time.monotonic, max_keys: int = 1_000_000):
+        if not (math.isfinite(rate) and math.isfinite(burst)) or rate <= 0 or burst <= 0:
+            raise ValueError("rate and burst must be finite and > 0")
         self.rate = rate
         self.burst = burst
         self.clock = clock
@@ -35,7 +36,7 @@ class RateLimiter:
                 self._buckets.popitem(last=False)
         else:
             self._buckets.move_to_end(key)
-            b[0] = min(self.burst, b[0] + (now - b[1]) * self.rate)
+            b[0] = min(self.burst, b[0] + max(0.0, now - b[1]) * self.rate)
             b[1] = now
         if b[0] >= cost:
             b[0] -= cost

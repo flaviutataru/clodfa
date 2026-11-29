@@ -13,9 +13,19 @@ def main(argv=None) -> int:
     ap.add_argument("--order", help="comma-separated order to check (default: declaration order)")
     args = ap.parse_args(argv)
 
-    p = Pipeline.load(args.pipeline)
+    try:
+        p = Pipeline.load(args.pipeline)
+    except FileNotFoundError:
+        print(f"error: file not found: {args.pipeline}", file=sys.stderr)
+        return 2
+    except (ValueError, RuntimeError) as e:
+        print(f"error: invalid pipeline: {e}", file=sys.stderr)
+        return 2
+    except Exception as e:  # malformed YAML/JSON
+        print(f"error: could not read {args.pipeline}: {e}", file=sys.stderr)
+        return 2
     declared = list(p.stages)
-    order = args.order.split(",") if args.order else declared
+    order = [x.strip() for x in args.order.split(",") if x.strip()] if args.order else declared
 
     if args.command == "check":
         r = p.check(order)
@@ -29,8 +39,13 @@ def main(argv=None) -> int:
             print(f"  - {e}")
         return 1
 
-    before = p.check(declared)
-    best, cost = p.optimize()
+    before = p.check(order)
+    declared = order
+    try:
+        best, cost = p.optimize()
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     if best is None:
         print("No valid order exists.")
         return 1

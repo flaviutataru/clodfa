@@ -22,9 +22,11 @@ shield/     trust.py (7-day trust, IPv6 /64 grouping, LRU-capped), ratelimit.py 
             challenge.py (stateless HMAC proof-of-work + per-browser pass tokens), evidence.py
             (abuse-report drafts), shield.py (decision pipeline)
 examples/   shield_pipeline.yaml
-tests/      unittest suite (34 tests)
+tests/      unittest suite (49 tests)
 docs/       PROJECT.md (design, French), DECENTRALIZED.md (dweb research), MUTUAL_AID.md (share)
-static/ stats/ ads/ autoscale/ editor/ sdk/ dweb/ share/   planned modules (README stubs)
+bench/      reference benchmark (python bench/bench.py)
+static/ search/ stats/ ads/ autoscale/ admin/ editor/ sdk/ dweb/ share/   planned modules (README stubs)
+            docs/CACHE.md = full layered-cache design
 ```
 
 ## Run
@@ -78,6 +80,13 @@ python -m core optimize examples/shield_pipeline.yaml
 6. Start the Rust core (`clodfa-rs/` or a Cargo workspace), porting core + shield first.
 7. Later: DB protocol proxy, template/footprint learning per URL mask and language, self-tuning
    with logged, reversible changes, config importer, plugin system, apt/rpm packages.
+
+## Review findings
+
+An independent three-part review (29 Nov 2026) is summarized in docs/PROJECT.md §21: what was
+fixed, and 12 open design questions (scope, IPv6 hierarchy, crawler verification, pre-decide()
+attacks, persistent state, signing-shield design, page-learning risks, DB proxy, share SRI, admin
+hardening, moving-target scope, production features). Read it before changing the shield.
 
 ## Conventions
 

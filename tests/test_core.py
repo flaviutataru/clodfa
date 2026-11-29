@@ -58,6 +58,27 @@ class CoreTests(unittest.TestCase):
         if before.valid:
             self.assertLessEqual(cost, before.expected_cost)
 
+    def test_several_producers_not_a_false_cycle(self):
+        p = Pipeline([
+            Stage("A", requires={"x"}, provides={"y"}),
+            Stage("B", requires={"y"}, provides={"x"}),
+            Stage("C", provides={"x"}),
+        ])
+        self.assertTrue(p.check(["C", "A", "B"]).valid)
+        order, _ = p.optimize()
+        self.assertEqual(order[0], "C")
+
+    def test_from_dict_validation(self):
+        p = Pipeline.from_dict({"inputs": "ip", "stages": [{"name": "a", "requires": "ip"}]})
+        self.assertEqual(p.stages["a"].requires, {"ip"})
+        for bad in (None, {"stages": [{"cost": 1}]}, {"stages": [{"name": "a", "requires": [1]}]}):
+            with self.assertRaises(ValueError):
+                Pipeline.from_dict(bad)
+
+    def test_non_finite_cost_rejected(self):
+        with self.assertRaises(ValueError):
+            Stage("a", cost=float("nan"))
+
     def test_bad_exit_rate(self):
         with self.assertRaises(ValueError):
             Stage("a", exit_rate=1.5)

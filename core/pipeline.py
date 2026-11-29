@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
@@ -29,6 +30,8 @@ class Stage:
     accepts_children: set[str] = field(default_factory=lambda: {ANY})
 
     def __post_init__(self) -> None:
+        if not (math.isfinite(self.cost) and math.isfinite(self.exit_rate)):
+            raise ValueError(f"{self.name}: cost and exit_rate must be finite numbers")
         if not 0.0 <= self.exit_rate <= 1.0:
             raise ValueError(f"{self.name}: exit_rate must be between 0 and 1")
         if self.cost < 0:
@@ -69,20 +72,33 @@ class Pipeline:
 
     @classmethod
     def from_dict(cls, data: dict) -> "Pipeline":
+        if not isinstance(data, dict):
+            raise ValueError("pipeline file must contain a mapping with a 'stages' list")
+
+        def names(raw, field, default):
+            v = raw.get(field, default)
+            if isinstance(v, str):
+                return {v}  # "ip" means one item, not {'i', 'p'}
+            if not isinstance(v, (list, tuple, set)) or not all(isinstance(x, str) for x in v):
+                raise ValueError(f"{raw.get('name', '?')}: '{field}' must be a list of names")
+            return set(v)
+
         stages = []
-        for raw in data.get("stages", []):
+        for i, raw in enumerate(data.get("stages") or []):
+            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+                raise ValueError(f"stage #{i + 1} needs a 'name'")
             stages.append(
                 Stage(
                     name=raw["name"],
-                    requires=set(raw.get("requires", [])),
-                    provides=set(raw.get("provides", [])),
+                    requires=names(raw, "requires", []),
+                    provides=names(raw, "provides", []),
                     cost=float(raw.get("cost", 0)),
                     exit_rate=float(raw.get("exit_rate", 0)),
-                    accepts_parents=set(raw.get("accepts_parents", [ANY])),
-                    accepts_children=set(raw.get("accepts_children", [ANY])),
+                    accepts_parents=names(raw, "accepts_parents", [ANY]),
+                    accepts_children=names(raw, "accepts_children", [ANY]),
                 )
             )
-        return cls(stages, data.get("inputs", []))
+        return cls(stages, names(data, "inputs", []))
 
     @classmethod
     def load(cls, path: str | Path) -> "Pipeline":
@@ -104,7 +120,9 @@ class Pipeline:
         return self.stages[parent].accepts_child(child) and self.stages[child].accepts_parent(parent)
 
     def has_dependency_cycle(self) -> bool:
-        """True if the requires/provides graph has a cycle (e.g. A needs B's output and B needs A's)."""
+        """Informational: True if the requires/provides graph has a cycle. Not used for validity —
+        with several producers of the same item a cycle in this graph can still allow a valid order;
+        the presence check and the optimizer decide validity exactly."""
         producers: dict[str, set[str]] = {}
         for s in self.stages.values():
             for p in s.provides:
@@ -133,9 +151,6 @@ class Pipeline:
             return Report(False, [], [f"unknown stage(s): {', '.join(unknown)}"], None)
         if sorted(order) != sorted(self.stages):
             errors.append("order must contain every stage exactly once")
-
-        if self.has_dependency_cycle():
-            errors.append("dependency cycle detected: the stages do not form a DAG")
 
         # Local rule: each consecutive link is green only if both sides agree.
         links = [Link(a, b, self.link_ok(a, b)) for a, b in zip(order, order[1:])]
@@ -180,9 +195,6 @@ class Pipeline:
             return [], 0.0
         if n > max_stages:
             raise ValueError(f"exact optimizer supports up to {max_stages} stages (got {n})")
-        if self.has_dependency_cycle():
-            return None, None
-
         idx = {name: i for i, name in enumerate(names)}
         st = [self.stages[nm] for nm in names]
         full = (1 << n) - 1

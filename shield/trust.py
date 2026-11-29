@@ -3,7 +3,8 @@
 Rules from the Clodfa design:
 - Clients are grouped by IPv4 address, or by IPv6 /64 prefix (an attacker can rotate addresses
   inside a /64 on every packet).
-- Trust is earned slowly: a client becomes trusted after TRUST_AFTER of good behaviour.
+- Trust is earned slowly: a client becomes trusted after TRUST_AFTER (7 days) since its first passed
+  check AND good activity on at least `min_active_days` distinct days.
 - Trust is revoked instantly on the first abuse, and the clock restarts.
 - Trusted clients go straight to the main server; new or suspect ones go through the scrubbing node.
 
@@ -50,6 +51,8 @@ class Record:
     first_good: float
     banned_until: float = 0.0
     strikes: int = 0
+    active_days: int = 1      # distinct days with good activity
+    last_day: int = -1
 
 
 class TrustStore:
@@ -57,11 +60,15 @@ class TrustStore:
         self,
         trust_after: float = TRUST_AFTER,
         ban_seconds: float = 3600,
+        min_active_days: int = 3,
+        max_ban: float = 7 * 24 * 3600,
         clock: Callable[[], float] = time.time,
         max_records: int = 500_000,
     ):
         self.trust_after = trust_after
         self.ban_seconds = ban_seconds
+        self.min_active_days = min_active_days
+        self.max_ban = max_ban
         self.clock = clock
         self.max_records = max_records
         self._records: "OrderedDict[str, Record]" = OrderedDict()
@@ -82,20 +89,25 @@ class TrustStore:
         if rec is None:
             return Route.SCRUB  # unknown clients cost nothing
         now = self.clock()
+        self._records.move_to_end(key)  # also refreshes bans, so a flood can't evict them early
         if rec.banned_until > now:
             return Route.DROP
-        self._records.move_to_end(key)
-        if now - rec.first_good >= self.trust_after:
+        if now - rec.first_good >= self.trust_after and rec.active_days >= self.min_active_days:
             return Route.DIRECT
         return Route.SCRUB
 
     def mark_good_key(self, key: str) -> None:
         """Start (or keep) the trust clock for a client that passed a check."""
+        now = self.clock()
+        day = int(now // 86400)
         rec = self._records.get(key)
         if rec is None:
-            self._insert(key, Record(first_good=self.clock()))
-        else:
-            self._records.move_to_end(key)
+            self._insert(key, Record(first_good=now, last_day=day))
+            return
+        self._records.move_to_end(key)
+        if rec.banned_until <= now and day != rec.last_day:
+            rec.active_days += 1
+            rec.last_day = day
 
     def report_abuse_key(self, key: str, ban_seconds: Optional[float] = None) -> None:
         """Revoke trust instantly. Repeat offenders get longer bans (doubling)."""
@@ -106,8 +118,9 @@ class TrustStore:
             self._insert(key, rec)
         rec.strikes += 1
         base = self.ban_seconds if ban_seconds is None else ban_seconds
-        rec.banned_until = now + base * (2 ** (rec.strikes - 1))
+        rec.banned_until = now + min(self.max_ban, base * (2 ** min(rec.strikes - 1, 30)))
         rec.first_good = rec.banned_until  # the 7-day clock restarts after the ban
+        rec.active_days = 0
         self._records.move_to_end(key)
 
     # ----- address-based convenience API -----

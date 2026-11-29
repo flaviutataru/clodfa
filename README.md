@@ -23,10 +23,10 @@ Clodfa exists so they aren't. Small sites and small hosts face the same problems
 Clodfa aims to be **one coherent, self-hosted layer** you put in front of your server:
 
 - 🛡️ **Shield** — absorbs DDoS and abusive traffic, cheapest checks first.
-- ⚡ **Speed** — layered caching, snapshots under load, self-learning static delivery.
-- 🔎 **Search** — a built-in, real-time full-text index, no separate search cluster.
-- 🧠 **Self-tuning** — learns your site's traffic and fixes weak configuration on its own.
-- 🤝 **Mutual aid** — strong servers can lend spare capacity to weak sites and open source projects.
+- ⚡ **Speed** *(planned)* — layered caching, snapshots under load, self-learning static delivery.
+- 🔎 **Search** *(planned)* — a built-in, real-time full-text index, no separate search cluster.
+- 🧠 **Self-tuning** *(planned)* — learns your site's traffic and fixes weak configuration on its own.
+- 🤝 **Mutual aid** *(planned)* — strong servers can lend spare capacity to weak sites and open source projects.
 - 🧩 **Modular** — a tiny core; install only the modules you need.
 
 ## How it works
@@ -39,20 +39,21 @@ flowchart LR
     B -- yes --> X[Tiny 503 page]
     B -- no --> L{Over rate limit?}
     L -- yes --> X
-    L -- no --> T{Trusted 7+ days?}
+    L -- no --> T{Trusted?}
     T -- yes --> M[(Main server)]
     T -- no --> C{Browser with valid pass?}
     C -- no --> P[Light proof-of-work]
     C -- yes --> S[Scrubbing node] --> M
+    T -- non-browser client --> S
 ```
 
-The **core engine** lets you declare each stage's inputs, outputs, cost and exit rate, checks that an ordering is valid, and finds the cheapest valid order automatically:
+The **core engine** lets you declare each stage's inputs, outputs, cost and exit rate, checks that an ordering is valid, and finds the cheapest valid order automatically. Security-critical ordering is declared as a dependency (here, `trusted_fast_path` requires `rate_checked`, so even trusted clients stay rate limited):
 
 ```text
 $ python -m core optimize examples/shield_pipeline.yaml
 Declared order: normalize_ip -> parse_request -> deep_inspection -> rate_limit -> challenge -> banlist -> trusted_fast_path  cost 449.616
-Best order:     normalize_ip -> banlist -> trusted_fast_path -> rate_limit -> parse_request -> challenge -> deep_inspection  cost 104.514
-Saving: 76.8% per request
+Best order:     normalize_ip -> banlist -> rate_limit -> trusted_fast_path -> parse_request -> challenge -> deep_inspection  cost 105.024
+Saving: 76.6% per request
 ```
 
 ## Quick start
@@ -62,7 +63,7 @@ Requires Python 3.10+.
 ```bash
 git clone https://github.com/flaviutataru/clodfa.git
 cd clodfa
-pip install pyyaml                                  # optional, for YAML pipelines
+pip install pyyaml                                  # needed for YAML pipelines and the test suite
 python -m unittest discover -s tests -t .           # run the test suite
 python -m core check examples/shield_pipeline.yaml  # validate a pipeline
 python -m core optimize examples/shield_pipeline.yaml
@@ -87,8 +88,8 @@ elif d.action is Action.TINY:
 | Module | Status | What it does |
 |---|---|---|
 | `core` | ✅ Working | Pipeline declaration, validation (green/red links, presence, no cycles), cost model, exact optimizer |
-| `shield` | 🚧 Core working | 7-day trust, IPv6 /64 grouping, rate limiting, browser proof-of-work with per-browser pass, abuse-report drafts, memory-bounded under floods |
-| `static` | 📐 Designed | Layered cache (in-process → Redis → app), request coalescing, grace mode, snapshots under load |
+| `shield` | 🚧 Core working | Trust earned over 7 days of activity, IPv6 /64 grouping, rate limiting (one strike per burst), browser proof-of-work with a signed pass cookie, non-browser clients never trusted, abuse-report drafts, memory-bounded under floods |
+| `static` | 📐 Designed | Layered cache (static files → in-process → Redis → snapshots → app), request coalescing, grace mode — [design](docs/CACHE.md) |
 | `search` | 📐 Designed | Embedded real-time full-text index fed by your database, files or served pages |
 | `stats` | 📐 Designed | Visitor counts with no personal data and no cookies (k-anonymity) |
 | `ads` | 📐 Designed | Fast, non-targeted ad serving decided at the edge |
@@ -100,7 +101,7 @@ elif d.action is Action.TINY:
 
 ## Principles
 
-- **Every install is different inside.** Each server derives its own internal protocol, secrets and code paths from a private seed (moving-target defense), so an exploit built against one Clodfa server doesn't work on the next. Visitors see identical, correct behaviour everywhere.
+- **Every install is different inside** *(planned)*. Each server derives its own secrets and internals from a private seed (moving-target defense), so an exploit tuned to one server's internals doesn't transfer as-is to the next. It raises the cost of attacks; it never replaces correct code. Visitors see identical, correct behaviour everywhere.
 - **Defend, never retaliate.** The shield passes, blocks, challenges or slows down. It never sends traffic back at a source address — attacking addresses usually belong to innocent infected machines or are spoofed.
 - **Stay up for search engines.** Blocked requests get a tiny `503 + Retry-After`, so crawlers see "busy", not "gone".
 - **Unknown visitors cost nothing.** No state is created until a client passes a check; every table is capped.
@@ -108,8 +109,12 @@ elif d.action is Action.TINY:
 - **Privacy by design.** Aggregates only, no tracking cookies, each install keeps its own private data.
 - **Light enough to adopt.** A tool meant to save resources must be cheap to run.
 - **Easy for beginners.** Safe defaults, presets, plain-language errors, one-command install, and a config importer so nobody has to rewrite their Nginx or Apache setup (planned).
-- **Open to every language.** A fast, safe Rust core, with plugins you can write in any language.
-- **Servers helping servers.** Those with spare power can lend it to those without.
+- **Open to every language** *(planned)*. A fast, safe Rust core, with plugins you can write in any language.
+- **Servers helping servers** *(planned)*. Those with spare power can lend it to those without.
+
+## Scope, honestly
+
+Clodfa defends at the application layer (HTTP floods, abusive bots, scraping) and against modest network floods. No single self-hosted server can absorb a volumetric attack that saturates its uplink: for that you still need protection from your hosting provider or upstream network. Keep your origin server firewalled so that only Clodfa can reach it.
 
 ## Performance (reference implementation)
 
@@ -117,18 +122,22 @@ The Python code is the reference implementation; the production server will be w
 
 | Benchmark (single core) | Result |
 |---|---|
-| Shield decisions, normal traffic | ~870,000 / s |
-| Shield decisions, flood of new sources | ~17,000 / s, no trust state created |
+| Shield decisions, normal traffic | ~1,000,000 / s |
+| Shield decisions, flood of new sources | ~16,000 / s, no trust state created |
 | IP parsing (cached) | ~0.2 µs |
+
+Reproduce with `python bench/bench.py`.
 
 ## Roadmap
 
 - [x] Core pipeline engine and optimizer
 - [x] Shield: trust store, rate limiter, proof-of-work challenge, evidence log, tiny 503
+- [ ] Proof of concept of the page-learning engine (the riskiest idea, tested first)
 - [ ] Nginx / HAProxy config generator to protect a real server
+- [ ] Hierarchical limits for IPv6 (/64, /56, /48), verified crawlers (Googlebot etc.), connection-level limits
+- [ ] Persistent state and a shared secret across workers and restarts
 - [ ] Signing shield: internal components only accept requests signed by the shield
 - [ ] Moving-target defense: per-install seed for internal protocol, secrets, stage order and memory layout
-- [ ] Proof of concept of the page-learning engine (template vs dynamic zones, per URL and language)
 - [ ] Layered cache, request coalescing, grace mode, snapshots under load
 - [ ] Real-time search module
 - [ ] Database protocol proxy and page-template learning to speed up queries without code changes
@@ -139,7 +148,7 @@ The Python code is the reference implementation; the production server will be w
 - [ ] Web administration panel (local-only by default, 2FA)
 - [ ] Packages: `apt install clodfa` (Debian/Ubuntu), `dnf install clodfa` (CentOS/RHEL/Fedora), one-command script, Docker image
 
-The full design (in French) is in [`docs/PROJECT.md`](docs/PROJECT.md).
+Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md).
 
 ## Contributing
 

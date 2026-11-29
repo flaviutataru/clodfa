@@ -27,7 +27,7 @@ class ShieldTests(unittest.TestCase):
 
     def test_trust_earned_after_7_days(self):
         clock = FakeClock()
-        ts = TrustStore(clock=clock)
+        ts = TrustStore(clock=clock, min_active_days=1)
         self.assertIs(ts.route("192.0.2.1"), Route.SCRUB)
         ts.mark_good("192.0.2.1")
         clock.t += 6 * DAY
@@ -37,7 +37,7 @@ class ShieldTests(unittest.TestCase):
 
     def test_trust_revoked_instantly_and_clock_restarts(self):
         clock = FakeClock()
-        ts = TrustStore(clock=clock, ban_seconds=3600)
+        ts = TrustStore(clock=clock, ban_seconds=3600, min_active_days=1)
         ts.mark_good("192.0.2.1")  # first contact passed a check
         clock.t += 8 * DAY
         self.assertTrue(ts.is_trusted("192.0.2.1"))
@@ -45,6 +45,8 @@ class ShieldTests(unittest.TestCase):
         self.assertIs(ts.route("192.0.2.1"), Route.DROP)
         clock.t += 3601
         self.assertIs(ts.route("192.0.2.1"), Route.SCRUB)
+        clock.t += DAY
+        ts.mark_good("192.0.2.1")  # good activity again after the ban
         clock.t += 7 * DAY
         self.assertIs(ts.route("192.0.2.1"), Route.DIRECT)
 
@@ -75,6 +77,31 @@ class ShieldTests(unittest.TestCase):
         for i in range(1000):
             ts.mark_good(f"10.0.{i // 250}.{i % 250}")
         self.assertEqual(len(ts), 100)
+
+    def test_trust_needs_activity_on_several_days(self):
+        clock = FakeClock()
+        ts = TrustStore(clock=clock, min_active_days=3)
+        ts.mark_good("192.0.2.1")
+        clock.t += 8 * DAY                      # one visit, then silence: not trusted
+        self.assertIs(ts.route("192.0.2.1"), Route.SCRUB)
+        ts.mark_good("192.0.2.1")
+        clock.t += DAY
+        ts.mark_good("192.0.2.1")               # third distinct day
+        self.assertIs(ts.route("192.0.2.1"), Route.DIRECT)
+
+    def test_ban_survives_flood_of_new_records(self):
+        ts = TrustStore(clock=FakeClock(), max_records=50)
+        ts.report_abuse("198.51.100.7")
+        for i in range(500):
+            ts.mark_good(f"10.0.{i // 250}.{i % 250}")
+            ts.route("198.51.100.7")            # the attacker keeps knocking: ban is refreshed
+        self.assertIs(ts.route("198.51.100.7"), Route.DROP)
+
+    def test_huge_strike_count_does_not_overflow(self):
+        ts = TrustStore(clock=FakeClock())
+        for _ in range(2000):
+            ts.report_abuse("192.0.2.66")
+        self.assertIs(ts.route("192.0.2.66"), Route.DROP)
 
 
 if __name__ == "__main__":

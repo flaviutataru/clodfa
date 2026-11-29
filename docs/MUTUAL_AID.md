@@ -28,7 +28,7 @@ Phase 1 alone covers most of the bandwidth of a typical small site, and it's the
 2. **Donor accepts** a recipient (allowlist) and declares its **caps**: max bandwidth, max storage, max requests/second, and an optional time window.
 3. **Donor fetches and verifies**: a file is only served if its hash matches the signed manifest. A donor can never be tricked into serving content the recipient didn't publish.
 4. **Traffic is redirected** by the recipient, from its own pages: asset URLs point to the donor's mirror hostname (or are resolved by hash, which ties in with the IPFS option in `docs/DECENTRALIZED.md`).
-5. **Origin fallback**: if a donor is full or offline, the recipient's own server answers. Visitors never see an error because of a donor.
+5. **Origin fallback**: if a donor is full or offline, assets must still load from the recipient's own server. Because the browser fetches from the donor directly, this needs a client-side fallback (a small script, or the recipient's own pages switching back to origin URLs when a donor fails health checks).
 
 ## Safety rules (non-negotiable)
 
@@ -37,7 +37,8 @@ Phase 1 alone covers most of the bandwidth of a typical small site, and it's the
 - **The donor's own shield stays on.** Shared traffic goes through the same early-exit pipeline as everything else.
 - **No TLS keys handed over in phase 1.** Donors serve from their own hostnames (e.g. `mirror.donor.example/recipient/...`). Serving under the recipient's domain would require trusting the donor with a certificate, which is phase 3 and opt-in.
 - **Privacy-preserving logs.** Donors keep aggregate counters only (same rules as `stats`), never visitor IPs tied to the recipient's content.
-- **Content responsibility.** The signed manifest records who published what. Donors can drop a recipient at any time, and a report procedure covers illegal content.
+- **Visitors are protected, not just donors.** JS and CSS served by a donor must carry Subresource Integrity (`integrity="sha384-…"`) in the recipient's pages, so a malicious or compromised donor can't alter what visitors run. Mirrors use a separate registrable domain, `X-Content-Type-Options: nosniff`, and manifests carry a version and an expiry date.
+- **Content responsibility.** The signed manifest records who published what. Donors can drop a recipient at any time. *(A report procedure for illegal content is still to be written.)*
 
 ## Example configuration
 

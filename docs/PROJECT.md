@@ -87,7 +87,6 @@ On installe seulement ce qu'on veut. Le cœur reste minuscule ; chaque module es
 
 ### 5.3 `stats` — tracking des visiteurs
 - **Sans données personnelles, sans cookie** : des compteurs agrégés (visites par jour, pays, région), avec **k-anonymat** (un groupe de moins de 10 s'affiche « <10 »). L'adresse IP sert seulement à déduire le pays/la région, puis elle est **oubliée** — jamais stockée.
-- Réutilise l'approche déjà conçue pour I'm Still Mine.
 
 ### 5.4 `ads` — serveur de publicité rapide
 - But : **servir une pub le plus vite possible** → **décision locale/edge**, pas d'aller-retour réseau, pub pré-calculée / mise en cache.
@@ -117,7 +116,7 @@ On installe seulement ce qu'on veut. Le cœur reste minuscule ; chaque module es
 
 ---
 
-## 8. Décisions à prendre
+## 8. Décisions à prendre *(historique — résolu : on a commencé par `shield`, pub non ciblée, structure validée ; le vieux script est remplacé par une réécriture d'après ce document)*
 
 1. **Structure : validée** → **un seul dépôt, un cœur, des modules en dossiers** (`core/`, `shield/`, …).
 2. **Par quel module commencer ?** Recommandation : `shield` (le cœur historique et la meilleure vitrine).
@@ -126,7 +125,7 @@ On installe seulement ce qu'on veut. Le cœur reste minuscule ; chaque module es
 
 ---
 
-## 9. Feuille de route suggérée
+## 9. Feuille de route suggérée *(historique — voir la section 14 et la section 20)*
 
 - **Phase 0 — `core` minimal** : format de déclaration (`requires`/`provides`/`cost`), règle vert/rouge, 2 invariants, calcul du coût. Un petit moteur Python + un SDK.
 - **Phase 1 — `shield`** : le bouclier anti-DDoS, écrit comme un pipeline Clodfa. La vitrine.
@@ -148,6 +147,12 @@ clodfa/
 ├── stats/         # module tracking sans données personnelles
 ├── ads/           # module serveur de pub rapide
 ├── autoscale/     # module montée en charge
+├── search/        # module recherche en temps réel
+├── share/         # module entraide entre serveurs
+├── dweb/          # options décentralisées
+├── admin/         # interface d'administration web
+├── bench/         # benchmarks de référence
+├── tests/         # tests
 ├── editor/        # l'éditeur visuel (drag-and-drop + heatmap)
 ├── sdk/           # petits SDK par langage (déclaration requires/provides/cost)
 ├── examples/      # exemples de pipelines
@@ -218,7 +223,7 @@ Clodfa, c'est **un cœur** (optimiser des pipelines early-exit, visuellement) et
 ### 12.11 Simple pour un débutant
 - **Installation en une commande**, **zéro config** avec des défauts sûrs, **préréglages** (« WordPress », « site statique »…), messages d'erreur en langage clair qui disent comment corriger, et un **tableau de bord** pour ceux qui ne veulent pas toucher un fichier. La référence à battre : Caddy.
 
-### 12.12 Les trois priorités
+### 12.12 Les trois grands problèmes à résoudre (après le bouclier, priorité n° 1)
 1. **Recherche texte** rapide, quelle que soit la base (MySQL, Mongo…) ;
 2. **Vitesse des pages** (importante pour le SEO et pour les clients) ;
 3. **Optimisation des requêtes** sans toucher au code qui les fait.
@@ -242,7 +247,7 @@ Trafic normal : **132 000 → 873 000 décisions/s** par cœur (environ 7×). Pe
 
 ## 14. Feuille de route mise à jour
 
-- **Fait** : `core` (Phase 0), cœur du `shield` (confiance, limiteur, puzzle, cookie de passage, preuves, mini-page 503), recherche sur `dweb`, conception de `share`.
+- **Fait** : `core` (Phase 0), cœur du `shield` (confiance, limiteur, puzzle, cookie de passage, preuves, mini-page 503), note de recherche `dweb`, conception de `share`.
 - **Ensuite** : générateur de config Nginx/HAProxy pour protéger un vrai serveur ; bouclier signeur.
 - **Puis** : cache en couches + coalescence + grace mode ; instantanés sous charge ; recherche intégrée.
 - **Plus tard** : proxy BDD et apprentissage par masques d'URL ; auto-optimisation ; chemin rapide Rust + eBPF/XDP ; installeur en une commande.
@@ -357,7 +362,7 @@ Avec Nginx ou Apache, tous les serveurs du monde font tourner le même code, de 
 
 ### 19.2 Ce qui change d'une installation à l'autre
 À l'installation, Clodfa tire une **graine secrète** (seed) propre au serveur. Elle détermine :
-- **Les secrets** : clés HMAC du bouclier signeur, des puzzles et des cookies de passage (déjà par instance dans le code actuel).
+- **Les secrets** : clés HMAC du bouclier signeur, des puzzles et des cookies de passage. *(Aujourd'hui, le code tire une clé aléatoire par processus, non sauvegardée ; il faut une clé par installation, persistante et partagée entre workers, dérivée de la graine.)*
 - **Le protocole interne** entre le bouclier et les modules (cache, recherche, application) : noms des en-têtes internes, format et place de l'empreinte de signature, ordre des champs. C'était déjà dans l'idée d'origine : chaque bouclier parle un protocole légèrement différent.
 - **Les formats visibles mais neutres** : nom du cookie de passage, format du jeton de puzzle, chemins internes.
 - **L'ordre des étapes indépendantes** du pipeline : quand plusieurs ordres ont le même coût (ou presque), l'optimiseur en choisit un selon la graine.
@@ -369,6 +374,9 @@ Avec Nginx ou Apache, tous les serveurs du monde font tourner le même code, de 
 - **Testée** : la suite de tests tourne avec de nombreuses graines différentes et doit donner les mêmes décisions à chaque fois.
 - **Un ralentisseur, pas un mur** : la diversité augmente fortement le coût d'une attaque, mais ne remplace pas un code correct, des mises à jour et la sûreté mémoire de Rust. On fait les deux.
 - **Rotation** : la graine peut être changée (par exemple à chaque mise à jour) sans interruption.
+
+### 19.4 Avis de la revue (à trancher)
+La revue d'architecture juge que les **secrets par installation** (dérivés de la graine) et le durcissement de la compilation ont une vraie valeur, mais que randomiser les noms d'en-têtes et l'ordre des champs du protocole interne apporte peu de sécurité pour un coût élevé (débogage, plusieurs serveurs). La diversité à la compilation entre aussi en conflit avec des paquets apt/rpm identiques pour tous. Elle ne protège pas non plus contre les failles de logique. Proposition : garder les secrets par installation et le durcissement ; garder la randomisation du protocole comme option expérimentale, désactivée par défaut, jusqu'à preuve de son intérêt.
 
 ---
 
@@ -382,3 +390,38 @@ Preuve de concept visée :
 3. Mesurer : la part de la page correctement classée, et le gain de vitesse en servant le squelette depuis le cache.
 
 Si ça marche, on fige les interfaces entre modules (bouclier, cache, recherche, plugins) et on ouvre le travail aux contributeurs. Sinon, on l'apprend maintenant, avant d'avoir construit tout le reste.
+
+---
+
+## 21. Revue indépendante (29 novembre 2026)
+
+Trois relectures séparées, sur trois modèles différents : architecture et sécurité, exactitude du code, cohérence de la documentation.
+
+### 21.1 Corrigé tout de suite
+- **Puzzle facultatif** : `is_browser=False` évitait le puzzle et lançait l'horloge de confiance. Désormais les clients non-navigateurs ne gagnent **jamais** la confiance ; ils passent toujours par le filtrage et la limite de débit.
+- **Une seule page lourde bannissait un vrai visiteur** (60 ressources = plusieurs avertissements). Maintenant : **un avertissement par rafale** (`strike_cooldown`, 10 s).
+- **Confiance trop facile** (une requête le jour 1 et une le jour 7). Il faut maintenant une activité sur **au moins 3 jours distincts** en plus des 7 jours.
+- **Un bannissement pouvait être évincé** par un afflux de nouvelles adresses : un client banni est maintenant rafraîchi à chaque tentative ; durée de bannissement plafonnée (plus de dépassement numérique).
+- **Plantage sur un cookie ou un jeton contenant des caractères non-ASCII** (une simple requête pouvait faire une erreur 500) ; jetons non canoniques (`0012…`) réutilisables ; table anti-rejeu sans plafond. Tout est corrigé et testé.
+- **Brouillons de signalement injectables** : un chemin contenant un retour à la ligne pouvait ajouter de fausses lignes ; méthode HTTP non tronquée. Corrigé (nettoyage + troncature).
+- **Adresse invalide** (`1.2.3.4:80`, vide…) : faisait planter ; maintenant bloquée proprement.
+- **Horloge** : le limiteur utilise une horloge monotone ; réglages `NaN`/infinis refusés.
+- **Optimiseur** : faux cycle détecté quand plusieurs étapes produisent la même donnée (corrigé) ; l'exemple déclare maintenant que `trusted_fast_path` passe **après** la limite de débit (sinon l'optimiseur rendait les clients de confiance illimités).
+- Validation des fichiers de pipeline, erreurs lisibles dans l'outil en ligne de commande, script de benchmark ajouté (`bench/bench.py`). **49 tests**.
+
+### 21.2 Questions de conception ouvertes (à trancher)
+1. **Portée** : un seul serveur ne peut pas absorber une attaque qui sature sa connexion. Clodfa protège la couche applicative et les petites attaques réseau ; il faut le dire (fait dans le README) et garder le serveur d'origine **fermé à tout sauf Clodfa**.
+2. **IPv6** : regrouper par /64 ne suffit pas (un attaquant avec un /48 a 65 536 blocs). Prévoir des compteurs hiérarchiques (/64, /56, /48, opérateur) et un budget global de nouveaux clients sous charge.
+3. **Robots d'indexation** : vérifier Googlebot & co par DNS inverse ou plages publiées, pour ne jamais les bloquer ni leur faire confiance par erreur. Une 503 prolongée plusieurs jours finit aussi par désindexer : la mini-page 503 est une protection de courte durée.
+4. **Attaques avant `decide()`** : flots de poignées TLS, slowloris, HTTP/2 « rapid reset », nombre de connexions : à traiter dans le serveur Rust.
+5. **État persistant** : confiance, bannissements et clé secrète sont en mémoire ; un redémarrage les perd, et plusieurs workers ont des clés différentes. Il faut une clé partagée et un état persistant.
+6. **Bouclier signeur** : faire « refuser les requêtes non signées » par l'application contredit « sans toucher au code ». Préférer d'abord un socket Unix / boucle locale / mTLS ; si HMAC : retirer les en-têtes de signature entrants, signer méthode + hôte + chemin + horodatage, identifiants de clé et double clé pendant la rotation.
+7. **Apprentissage des pages (§15.3)** : l'application rend la page entière, donc mettre le « squelette » en cache ne fait rien gagner sans fragments (ESI) ; des zones qui semblent statiques (jetons CSRF, nonces CSP, prix) seraient servies périmées ou à d'autres. La preuve de concept (§20) doit **battre un simple cache par URL**, et le cache reste **interdit par défaut** pour toute requête avec cookie/authentification.
+8. **Proxy de base de données** : un processus exposé à Internet avec le droit de lire la réplication = toute la base exposée s'il est compromis ; et il casse lecture-après-écriture, transactions, `NOW()`. Le faire tourner séparément, désactivé par défaut, jamais dans une transaction.
+9. **Entraide (`share`)** : la vérification des empreintes côté donneur ne protège pas les visiteurs ; il faut l'**intégrité des sous-ressources (SRI)** pour JS/CSS, un domaine séparé pour les miroirs, et un repli côté navigateur si un donneur est hors ligne (voir `MUTUAL_AID.md`).
+10. **Interface d'administration** : vérifier Host/Origin (attaques DNS rebinding, CSRF), jeton d'installation à usage unique, échapper tout texte venant d'attaquants (chemins, brouillons) ; l'auto-optimisation ne doit **pas** modifier seule les limites du bouclier (référence empoisonnable).
+11. **Défense par cible mouvante** : voir §19.4.
+12. **Production** : TLS avec ACME, HTTP/2 et HTTP/3, règles PROXY protocol / X-Forwarded-For, rechargement à chaud, journaux respectueux de la vie privée, métriques Prometheus, solution de repli quand XDP n'est pas disponible (fréquent sur VPS et conteneurs).
+
+### 21.3 Ce que la revue juge clairement juste
+Défendre sans jamais riposter ; signalements en brouillon relus par un humain ; puzzles sans état et tables plafonnées ; prouver d'abord la partie la plus risquée ; Rust pour le cœur exposé ; administration locale par défaut.
