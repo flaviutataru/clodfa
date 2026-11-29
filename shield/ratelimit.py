@@ -1,18 +1,16 @@
-"""Token-bucket rate limiter, keyed by client_key (IPv4 address or IPv6 /64)."""
+"""Token-bucket rate limiter, keyed by client_key (IPv4 address or IPv6 /64).
+
+Bounded memory: buckets live in an LRU (OrderedDict). When full, the least recently used bucket is
+dropped in O(1), so a flood of new sources never triggers a big scan or sort.
+"""
 
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
+from collections import OrderedDict
 from typing import Callable
 
 from .trust import client_key
-
-
-@dataclass
-class _Bucket:
-    tokens: float
-    updated: float
 
 
 class RateLimiter:
@@ -25,29 +23,24 @@ class RateLimiter:
         self.burst = burst
         self.clock = clock
         self.max_keys = max_keys
-        self._buckets: dict[str, _Bucket] = {}
+        self._buckets: "OrderedDict[str, list[float]]" = OrderedDict()  # key -> [tokens, updated]
 
-    def allow(self, addr: str, cost: float = 1.0) -> bool:
-        key = client_key(addr)
+    def allow_key(self, key: str, cost: float = 1.0) -> bool:
         now = self.clock()
         b = self._buckets.get(key)
         if b is None:
-            if len(self._buckets) >= self.max_keys:
-                self._evict(now)
-            b = _Bucket(self.burst, now)
+            b = [self.burst, now]
             self._buckets[key] = b
-        b.tokens = min(self.burst, b.tokens + (now - b.updated) * self.rate)
-        b.updated = now
-        if b.tokens >= cost:
-            b.tokens -= cost
+            if len(self._buckets) > self.max_keys:
+                self._buckets.popitem(last=False)
+        else:
+            self._buckets.move_to_end(key)
+            b[0] = min(self.burst, b[0] + (now - b[1]) * self.rate)
+            b[1] = now
+        if b[0] >= cost:
+            b[0] -= cost
             return True
         return False
 
-    def _evict(self, now: float) -> None:
-        """Under a flood of new keys, drop buckets that have fully refilled (they carry no state)."""
-        full_after = self.burst / self.rate
-        for k in [k for k, b in self._buckets.items() if now - b.updated >= full_after]:
-            del self._buckets[k]
-        if len(self._buckets) >= self.max_keys:  # still full: drop the oldest half
-            for k in sorted(self._buckets, key=lambda k: self._buckets[k].updated)[: self.max_keys // 2]:
-                del self._buckets[k]
+    def allow(self, addr: str, cost: float = 1.0) -> bool:
+        return self.allow_key(client_key(addr), cost)

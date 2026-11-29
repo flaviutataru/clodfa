@@ -8,7 +8,8 @@ a human reviews and sends them. Source addresses can be spoofed, so drafts say s
 from __future__ import annotations
 
 import time
-from collections import Counter, defaultdict
+from collections import Counter, OrderedDict
+from itertools import islice
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
@@ -26,14 +27,28 @@ class _Incident:
 
 
 class EvidenceLog:
-    def __init__(self, clock: Callable[[], float] = time.time, max_samples: int = 20):
+    def __init__(self, clock: Callable[[], float] = time.time, max_samples: int = 20, max_incidents: int = 100_000):
         self.clock = clock
         self.max_samples = max_samples
-        self._incidents: dict[str, _Incident] = defaultdict(lambda: _Incident(self.clock(), self.clock()))
+        self.max_incidents = max_incidents
+        self._incidents: "OrderedDict[str, _Incident]" = OrderedDict()
 
     def record(self, addr: str, reason: str, method: str = "", path: str = "") -> None:
+        self.record_key(client_key(addr), reason, method, path)
+
+    def record_key(self, key: str, reason: str, method: str = "", path: str = "") -> None:
         now = self.clock()
-        inc = self._incidents[client_key(addr)]
+        inc = self._incidents.get(key)
+        if inc is None:
+            inc = _Incident(now, now)
+            self._incidents[key] = inc
+            if len(self._incidents) > self.max_incidents:
+                # Keep the heaviest offenders: drop the smallest of the oldest few, O(1)-ish.
+                oldest = list(islice(self._incidents, 16))
+                victim = min(oldest, key=lambda k: self._incidents[k].count)
+                del self._incidents[victim]
+        else:
+            self._incidents.move_to_end(key)
         inc.last = now
         inc.count += 1
         inc.reasons[reason] += 1

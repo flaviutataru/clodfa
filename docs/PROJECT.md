@@ -161,3 +161,88 @@ clodfa/
 ## 11. En résumé
 
 Clodfa, c'est **un cœur** (optimiser des pipelines early-exit, visuellement) et **des modules edge** (bouclier, cache, stats, pub, scaling) qu'on **héberge soi-même**, en **libre et gratuit**, en gardant tout **léger** pour que les gens l'adoptent. Le fil rouge : **mettre les choses pas chères d'abord, sortir tôt, et ne payer cher que quand il le faut** — pour protéger, accélérer, et faire économiser de l'argent à tout le monde.
+
+---
+
+## 12. Idées de la nuit du 29 novembre 2026
+
+### 12.1 Ce qu'on prend à Nginx, Varnish et Apache
+- **Nginx** : boucle d'événements, un worker par cœur, jamais bloquant (epoll). C'est pour ça qu'il bat Apache classique (un processus ou thread par connexion).
+- **Varnish** : cache entièrement en mémoire, **grace mode** (servir une page un peu périmée pendant qu'on la rafraîchit en arrière-plan) et **coalescence des requêtes** : mille visiteurs demandent la même page expirée → une seule requête part vers le backend.
+- **Apache** : l'écosystème de modules et la facilité pour les débutants. Mais la config par dossier est lue **une fois au démarrage**, pas à chaque requête comme `.htaccess`.
+
+### 12.2 Plus rapide que Nginx : chemin rapide + chemin intelligent
+- **Chemin rapide, près du noyau** : **eBPF/XDP** pour jeter les paquets d'attaque dans le pilote réseau, avant même la pile TCP ; **io_uring** pour regrouper les appels système ; **sendfile** (zéro copie) pour les fichiers ; **thread-per-core, shared-nothing** (chaque cœur possède ses connexions, son cache, ses compteurs, aucun verrou).
+- **Chemin intelligent, en espace utilisateur** : apprentissage, comparaison de pages, optimisation. Les programmes eBPF sont volontairement limités, et un bug dans le noyau fait tomber toute la machine.
+- Le code Python actuel est la **référence et le plan de contrôle** ; le chemin rapide sera en Rust + eBPF.
+
+### 12.3 Répartition du trafic
+- **Power of two choices** : on tire deux backends au hasard, on envoie au moins chargé. Simple, presque aussi bon qu'un équilibrage parfait.
+- **WebSockets** : une connexion longue, donc une seule décision à l'ouverture → routage collant (sticky) + pub/sub (ex. Redis) pour que les serveurs partagent les messages.
+
+### 12.4 Bouclier signeur (zéro confiance interne)
+- Tout passe par le bouclier. Il **signe** chaque requête qu'il laisse passer (empreinte HMAC liée à la config du serveur) ; le cache, la recherche et l'application **refusent** toute requête sans signature valide.
+- Même si quelqu'un atteint une partie interne directement, il est refusé.
+- Points d'attention : **rotation des clés** de signature, et le bouclier devient le point unique, donc il doit être le composant le plus solide et le plus simple.
+
+### 12.5 Que répondre à une requête bloquée
+- **Ne jamais renvoyer le trafic vers d'autres adresses**, même filtré par classe d'IP : les machines d'un botnet sont presque toujours des ordinateurs piratés de gens innocents (ou des adresses falsifiées), et légalement on deviendrait l'attaquant. La détection par classe est excellente ; on la garde, on change seulement la réaction.
+- Couper la connexion fait croire à **Google** que le site est hors ligne (mauvais pour le SEO).
+- Solution retenue (codée) : une **mini-page 503 + `Retry-After`** de quelques octets. Coût quasi nul, et les moteurs comprennent « occupé temporairement », pas « disparu ». Une page vide en **200** est à éviter : Google pourrait indexer des pages blanches. Option `block_mode: drop` pour couper sans réponse.
+
+### 12.6 Cache en couches
+1. **Mémoire du processus** pour les pages les plus chaudes (aucun saut réseau, le plus rapide possible) ;
+2. **Redis**, partagé entre serveurs ;
+3. l'**application** seulement ensuite.
+- Clodfa travaille **avec** le cache existant du site (Redis ou autre), sans le remplacer.
+
+### 12.7 Instantanés HTML sous charge (dégradation gracieuse)
+- Clodfa **pré-génère** des instantanés HTML des pages populaires.
+- Au-delà d'un seuil (ex. **95 %** de charge), il sert les instantanés au lieu du code dynamique ; retour au dynamique seulement **sous 80 %** (hystérésis, pour ne pas osciller).
+- Le propriétaire choisit **par page** : instantané seulement sous charge, ou **toujours**.
+- Toujours dynamiques : **connexion, panier, formulaires**, et toute page liée à un utilisateur connecté.
+
+### 12.8 Recherche plein texte intégrée
+- Un index **en temps réel** dans le serveur (ex. bibliothèque **Tantivy**), alimenté au fil des pages servies : recherche instantanée sans faire tourner Elasticsearch.
+
+### 12.9 Accélérer les requêtes BDD sans toucher au code (le gros défi)
+- Deux approches complémentaires :
+  1. **Proxy de base de données** qui parle le protocole de MySQL, PostgreSQL ou Mongo : l'application croit parler à sa base, Clodfa répond aux requêtes répétées depuis le cache, quel que soit le langage. Preuves que ça marche : **ProxySQL** (cache et réécriture MySQL) et **ReadySet**, qui lit le **flux de réplication** de la base pour savoir à l'instant quand une donnée change, ce qui règle l'invalidation.
+  2. **Apprentissage par masques d'URL** sans accès à la base : pour un masque comme `/cloud?page=search&q=…`, Clodfa compare beaucoup de réponses. Ce qui ne change jamais = gabarit (menu, mise en page) ; ce qui change avec le mot-clé = résultats de la requête (« extraction de gabarit »). On peut alors mettre en cache et **pré-charger** les résultats probables (préchargement prédictif).
+- Garde-fous : sans accès à la base, **TTL courts** (on ne sait pas quand les données changent) ; **ne jamais** mettre en cache une page liée à un utilisateur connecté (un visiteur verrait les données d'un autre) ; ne pré-charger que ce qui est très probable.
+
+### 12.10 Auto-optimisation
+- Le serveur apprend du profil du site et du trafic : pages chaudes à pré-générer, durées de cache par page, page suivante probable, limites du bouclier adaptées au rythme normal du site.
+- Chaque changement automatique est **journalisé et annulable**. Profilage **agrégé**, jamais par visiteur (RGPD).
+
+### 12.11 Simple pour un débutant
+- **Installation en une commande**, **zéro config** avec des défauts sûrs, **préréglages** (« WordPress », « site statique »…), messages d'erreur en langage clair qui disent comment corriger, et un **tableau de bord** pour ceux qui ne veulent pas toucher un fichier. La référence à battre : Caddy.
+
+### 12.12 Les trois priorités
+1. **Recherche texte** rapide, quelle que soit la base (MySQL, Mongo…) ;
+2. **Vitesse des pages** (importante pour le SEO et pour les clients) ;
+3. **Optimisation des requêtes** sans toucher au code qui les fait.
+
+---
+
+## 13. Revue du code et corrections (29 novembre 2026)
+
+| Problème | Correction | Résultat mesuré |
+|---|---|---|
+| Un enregistrement créé pour chaque nouvelle adresse avant toute vérification (~440 o/source, 10 M sources ≈ 4,4 Go) | Un client inconnu ne coûte rien ; enregistrement seulement après une vérification réussie ou un abus ; toutes les tables plafonnées (LRU) | 0 enregistrement de confiance après 200 000 sources d'attaque |
+| Adresse IP analysée 4 fois par requête (~70 % du CPU) | Analysée une seule fois, avec cache | 3,57 → 0,21 µs par analyse |
+| Bug : les avertissements n'expiraient jamais | Fenêtre glissante (`strike_window`) | Un vrai visiteur n'est plus banni à des semaines d'écart |
+| Éviction du limiteur : tri d'un million d'entrées en une requête | LRU en O(1) | Plus de pic de latence |
+| Un puzzle résolu débloquait toute une IP (bureau, opérateur mobile), pour toujours | Cookie de passage signé, par navigateur, qui expire (24 h) | — |
+| Requête bloquée = connexion coupée | Mini-page 503 + `Retry-After` par défaut | SEO protégé |
+
+Trafic normal : **132 000 → 873 000 décisions/s** par cœur (environ 7×). Pendant une inondation de nouvelles sources : 7 500 → 17 000/s ; la limite restante est Python lui-même, d'où le chemin rapide en Rust + eBPF.
+
+---
+
+## 14. Feuille de route mise à jour
+
+- **Fait** : `core` (Phase 0), cœur du `shield` (confiance, limiteur, puzzle, cookie de passage, preuves, mini-page 503), recherche sur `dweb`, conception de `share`.
+- **Ensuite** : générateur de config Nginx/HAProxy pour protéger un vrai serveur ; bouclier signeur.
+- **Puis** : cache en couches + coalescence + grace mode ; instantanés sous charge ; recherche intégrée.
+- **Plus tard** : proxy BDD et apprentissage par masques d'URL ; auto-optimisation ; chemin rapide Rust + eBPF/XDP ; installeur en une commande.

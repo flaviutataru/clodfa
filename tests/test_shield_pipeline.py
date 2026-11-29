@@ -69,6 +69,51 @@ class ShieldTests(unittest.TestCase):
         self.assertIs(d.action, Action.CHALLENGE)
         d2 = self.s.decide("192.0.2.1", challenge_token=d.challenge_token, nonce=solve(d.challenge_token))
         self.assertIs(d2.action, Action.SCRUB)
+        self.assertTrue(d2.pass_token)
+        self.c.t += 2  # let the bucket refill
+        self.assertIs(self.s.decide("192.0.2.1", pass_cookie=d2.pass_token).action, Action.SCRUB)
+
+    def test_pass_is_per_browser_not_per_ip(self):
+        d = self.s.decide("192.0.2.1")
+        d2 = self.s.decide("192.0.2.1", challenge_token=d.challenge_token, nonce=solve(d.challenge_token))
+        self.c.t += 2
+        # another browser behind the same office IP, without the cookie, is still challenged
+        self.assertIs(self.s.decide("192.0.2.1").action, Action.CHALLENGE)
+        # the pass does not work for a different client
+        self.assertIs(self.s.decide("192.0.2.2", pass_cookie=d2.pass_token).action, Action.CHALLENGE)
+
+    def test_pass_expires(self):
+        d = self.s.decide("192.0.2.1")
+        d2 = self.s.decide("192.0.2.1", challenge_token=d.challenge_token, nonce=solve(d.challenge_token))
+        self.c.t += 2 * DAY
+        self.assertIs(self.s.decide("192.0.2.1", pass_cookie=d2.pass_token).action, Action.CHALLENGE)
+
+    def test_strikes_decay(self):
+        s = Shield(ShieldConfig(rate=1, burst=1, strikes_before_ban=2, strike_window=60), clock=self.c)
+        s.decide("192.0.2.3", is_browser=False)
+        self.assertEqual(s.decide("192.0.2.3", is_browser=False).reason, "rate limited")  # strike 1
+        self.c.t += 3600  # an hour later: old strike forgotten
+        s.decide("192.0.2.3", is_browser=False)
+        self.assertEqual(s.decide("192.0.2.3", is_browser=False).reason, "rate limited")  # strike 1 again, no ban
+
+    def test_flood_memory_is_bounded(self):
+        s = Shield(ShieldConfig(max_tracked=1000), clock=self.c)
+        for i in range(20000):
+            s.decide(f"10.{i >> 16 & 255}.{i >> 8 & 255}.{i & 255}")
+        self.assertEqual(len(s.trust), 0)  # unknown browsers only got a challenge: no state
+        self.assertLessEqual(len(s.limiter._buckets), 1000)
+
+    def test_tiny_block_page(self):
+        from shield import TINY_503
+        head, body = TINY_503.split(b"\r\n\r\n", 1)
+        self.assertIn(b"503", head)
+        self.assertIn(b"Retry-After", head)
+        self.assertIn(f"Content-Length: {len(body)}".encode(), head)
+
+    def test_drop_mode(self):
+        s = Shield(ShieldConfig(rate=1, burst=1, block_mode="drop"), clock=self.c)
+        s.decide("192.0.2.4", is_browser=False)
+        self.assertIs(s.decide("192.0.2.4", is_browser=False).action, Action.DROP)
 
     def test_non_browser_goes_to_scrub(self):
         self.assertIs(self.s.decide("192.0.2.5", is_browser=False).action, Action.SCRUB)
@@ -80,7 +125,7 @@ class ShieldTests(unittest.TestCase):
 
     def test_flood_gets_banned_and_evidence_kept(self):
         actions = [self.s.decide("198.51.100.7", is_browser=False).action for _ in range(6)]
-        self.assertIn(Action.DROP, actions)
+        self.assertIn(Action.TINY, actions)
         self.assertEqual(self.s.decide("198.51.100.7", is_browser=False).reason, "banned")
         report = self.s.evidence.draft_report("198.51.100.7", "example.com")
         self.assertIn("DRAFT", report)
@@ -91,7 +136,9 @@ class ShieldTests(unittest.TestCase):
         self.c.t += 8 * DAY
         for _ in range(10):
             self.s.decide("192.0.2.9")
-        self.assertIs(self.s.decide("192.0.2.9").action, Action.DROP)
+        d = self.s.decide("192.0.2.9")
+        self.assertIs(d.action, Action.TINY)
+        self.assertEqual(d.reason, "banned")
 
 
 class EvidenceTests(unittest.TestCase):

@@ -29,6 +29,7 @@ class ShieldTests(unittest.TestCase):
         clock = FakeClock()
         ts = TrustStore(clock=clock)
         self.assertIs(ts.route("192.0.2.1"), Route.SCRUB)
+        ts.mark_good("192.0.2.1")
         clock.t += 6 * DAY
         self.assertIs(ts.route("192.0.2.1"), Route.SCRUB)
         clock.t += DAY
@@ -37,7 +38,7 @@ class ShieldTests(unittest.TestCase):
     def test_trust_revoked_instantly_and_clock_restarts(self):
         clock = FakeClock()
         ts = TrustStore(clock=clock, ban_seconds=3600)
-        ts.route("192.0.2.1")  # first contact
+        ts.mark_good("192.0.2.1")  # first contact passed a check
         clock.t += 8 * DAY
         self.assertTrue(ts.is_trusted("192.0.2.1"))
         ts.report_abuse("192.0.2.1")
@@ -62,6 +63,18 @@ class ShieldTests(unittest.TestCase):
         ts = TrustStore(clock=FakeClock())
         ts.report_abuse("2001:db8::1")
         self.assertIs(ts.route("2001:db8::dead:beef"), Route.DROP)
+
+    def test_unknown_clients_cost_nothing(self):
+        ts = TrustStore(clock=FakeClock())
+        for i in range(1000):
+            ts.route(f"10.0.{i // 250}.{i % 250}")
+        self.assertEqual(len(ts), 0)
+
+    def test_store_is_capped(self):
+        ts = TrustStore(clock=FakeClock(), max_records=100)
+        for i in range(1000):
+            ts.mark_good(f"10.0.{i // 250}.{i % 250}")
+        self.assertEqual(len(ts), 100)
 
 
 if __name__ == "__main__":

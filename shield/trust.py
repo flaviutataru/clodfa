@@ -7,21 +7,28 @@ Rules from the Clodfa design:
 - Trust is revoked instantly on the first abuse, and the clock restarts.
 - Trusted clients go straight to the main server; new or suspect ones go through the scrubbing node.
 
+Memory safety: an unknown client costs nothing. A record is only created once a client has passed a
+check (`mark_good`) or been caught abusing (`report_abuse`), and the store is capped (LRU), so a
+flood of new sources cannot exhaust memory.
+
 The shield only passes, drops, refuses or slows down. It never sends traffic back at a source
-address: those are often spoofed.
+address: those are often innocent or spoofed machines.
 """
 
 from __future__ import annotations
 
 import ipaddress
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import Callable, Optional
 
 TRUST_AFTER = 7 * 24 * 3600  # 7 days
 
 
+@lru_cache(maxsize=65536)
 def client_key(addr: str) -> str:
     """Return the grouping key: the IPv4 address, or the IPv6 /64 network."""
     ip = ipaddress.ip_address(addr)
@@ -51,48 +58,68 @@ class TrustStore:
         trust_after: float = TRUST_AFTER,
         ban_seconds: float = 3600,
         clock: Callable[[], float] = time.time,
+        max_records: int = 500_000,
     ):
         self.trust_after = trust_after
         self.ban_seconds = ban_seconds
         self.clock = clock
-        self._records: dict[str, Record] = {}
+        self.max_records = max_records
+        self._records: "OrderedDict[str, Record]" = OrderedDict()
 
-    def _get(self, addr: str) -> Record:
-        key = client_key(addr)
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def _insert(self, key: str, rec: Record) -> None:
+        self._records[key] = rec
+        self._records.move_to_end(key)
+        while len(self._records) > self.max_records:
+            self._records.popitem(last=False)  # least recently seen
+
+    # ----- key-based API (hot path: key computed once by the caller) -----
+
+    def route_key(self, key: str) -> Route:
         rec = self._records.get(key)
         if rec is None:
-            rec = Record(first_good=self.clock())
-            self._records[key] = rec
-        return rec
-
-    def route(self, addr: str) -> Route:
-        rec = self._get(addr)
+            return Route.SCRUB  # unknown clients cost nothing
         now = self.clock()
         if rec.banned_until > now:
             return Route.DROP
+        self._records.move_to_end(key)
         if now - rec.first_good >= self.trust_after:
             return Route.DIRECT
         return Route.SCRUB
+
+    def mark_good_key(self, key: str) -> None:
+        """Start (or keep) the trust clock for a client that passed a check."""
+        rec = self._records.get(key)
+        if rec is None:
+            self._insert(key, Record(first_good=self.clock()))
+        else:
+            self._records.move_to_end(key)
+
+    def report_abuse_key(self, key: str, ban_seconds: Optional[float] = None) -> None:
+        """Revoke trust instantly. Repeat offenders get longer bans (doubling)."""
+        now = self.clock()
+        rec = self._records.get(key)
+        if rec is None:
+            rec = Record(first_good=now)
+            self._insert(key, rec)
+        rec.strikes += 1
+        base = self.ban_seconds if ban_seconds is None else ban_seconds
+        rec.banned_until = now + base * (2 ** (rec.strikes - 1))
+        rec.first_good = rec.banned_until  # the 7-day clock restarts after the ban
+        self._records.move_to_end(key)
+
+    # ----- address-based convenience API -----
+
+    def route(self, addr: str) -> Route:
+        return self.route_key(client_key(addr))
+
+    def mark_good(self, addr: str) -> None:
+        self.mark_good_key(client_key(addr))
 
     def is_trusted(self, addr: str) -> bool:
         return self.route(addr) is Route.DIRECT
 
     def report_abuse(self, addr: str, ban_seconds: Optional[float] = None) -> None:
-        """Revoke trust instantly. Repeat offenders get longer bans (doubling)."""
-        rec = self._get(addr)
-        now = self.clock()
-        rec.strikes += 1
-        base = self.ban_seconds if ban_seconds is None else ban_seconds
-        rec.banned_until = now + base * (2 ** (rec.strikes - 1))
-        rec.first_good = rec.banned_until  # the 7-day clock restarts after the ban
-
-    def forget_older_than(self, seconds: float) -> int:
-        """Drop untrusted, unbanned records idle for long, to keep memory small under a flood."""
-        now = self.clock()
-        stale = [
-            k for k, r in self._records.items()
-            if r.banned_until <= now and now - r.first_good < self.trust_after and now - r.first_good > seconds
-        ]
-        for k in stale:
-            del self._records[k]
-        return len(stale)
+        self.report_abuse_key(client_key(addr), ban_seconds)
