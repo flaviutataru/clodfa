@@ -132,15 +132,17 @@ Clodfa defends at the application layer (HTTP floods, abusive bots, scraping) an
 
 What the future Rust server should achieve to be worth switching to. Nothing here is measured yet; the real comparison will be run on identical machines with published scripts.
 
-| Scenario | Nginx | Clodfa target |
-|---|---|---|
-| Static files | baseline | match (±10%) |
-| Cache hit, dynamic page | Nginx + `proxy_cache` | match or slightly better |
-| 1,000 visitors hit a page that just expired | up to 1,000 backend requests | **1** |
-| Backend down or overloaded | errors | **> 95%** of page views still answered |
-| HTTP flood from a botnet | degrades sharply | **> 90%** of real visitors served |
-| Flood of new attacking sources | depends on config | memory stays **flat** |
-| From install to protected site | manual configuration | **< 5 minutes** |
+| Scenario | Apache (tuned, event MPM) | Nginx (best tuned) | Clodfa target |
+|---|---|---|---|
+| Static files | slower than Nginx | baseline | **match Nginx** (±10%), so ahead of Apache |
+| Real site: dynamic pages + search + cache together | baseline | best setup (Nginx + `proxy_cache` + separate search engine) | **1.3× faster than best-tuned Nginx** (requests/s at the same p99 latency) |
+| 1,000 visitors hit a page that just expired | up to 1,000 backend requests | up to 1,000 (without `proxy_cache_lock`) | **1** |
+| Backend down or overloaded | errors | errors / stale if configured | **> 95%** of page views still answered |
+| HTTP flood from a botnet | degrades sharply | degrades sharply | **> 90%** of real visitors served |
+| Flood of new attacking sources | memory grows | depends on config | memory stays **flat** |
+| From install to protected site | manual configuration | manual configuration | **< 5 minutes** |
+
+Static files are served the same way everywhere, so parity is the honest goal there. The 1.3× goal is for a real site, where built-in search, layered caching and request coalescing remove the extra hops a classic stack needs.
 
 We won't claim to beat Nginx on raw static speed, or to survive a flood that saturates the network link. Method and details: [`docs/BENCHMARK_TARGETS.md`](docs/BENCHMARK_TARGETS.md).
 
