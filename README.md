@@ -6,7 +6,7 @@
 
 Open source · Self-hosted · Modular · Free
 
-[Why](#why-clodfa) · [How it works](#how-it-works) · [Goals vs Nginx](#goals-vs-nginx-targets-not-measurements) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Contributing](#contributing)
+[Why](#why-clodfa) · [How it works](#how-it-works) · [Goals vs Nginx](#goals-vs-nginx-targets-not-measurements) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Funding](#funding-donations-that-pay-contributors) · [Contributing](#contributing)
 
 </div>
 
@@ -167,9 +167,17 @@ Reproduce with `python bench/bench.py`.
 
 Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md).
 
-## Funding
+## Funding: donations that pay contributors
 
-Want to support Clodfa? Donations will go to a transparent, public fund (Open Collective), never to a person, and pay contributors directly: bounties on specific issues and agreed larger work, priced in public before work starts. See [`docs/FUNDING.md`](docs/FUNDING.md). Not set up yet.
+Good developers deserve to be paid, even on a free project. Clodfa's rule: **donations never go to a person.** They go to a public fund, and contributors are paid from it for the work they deliver.
+
+- 💶 **Where donations go:** an [Open Collective](https://opencollective.com) fund held by a non-profit fiscal host. Every donation and every payment is public.
+- 🎯 **Bounties:** specific issues carry a price, set in public *before* work starts. Whoever delivers the merged fix gets paid.
+- 🧱 **Bigger work:** larger pieces (like the Rust core) are agreed in a public issue, then paid from the fund once merged.
+- ⚖️ **Fair rules:** payment follows merged, reviewed work; nobody approves their own payment; a yearly public report shows money in, money out, and what it built.
+- 🙋 **Unpaid help is just as welcome.** Funding is a bonus for those who need it, not a ticket to participate.
+
+*Status: the fund isn't open yet.* Details in [`docs/FUNDING.md`](docs/FUNDING.md).
 
 ## Contributing
 
