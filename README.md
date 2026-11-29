@@ -23,7 +23,7 @@ Every Clodfa module (shield, cache, stats, ads) is a pipeline built on this core
 | Module | Status | What it does |
 |---|---|---|
 | `core` | Phase 0 — working | Pipeline declaration, validation, cost model, optimizer |
-| `shield` | Phase 1 — started | Anti-DDoS: trust store, IPv6 /64 grouping, early-exit filter pipeline |
+| `shield` | Phase 1 — in progress | Anti-DDoS decision pipeline: 7-day trust store, IPv6 /64 grouping, rate limiter, browser proof-of-work challenge, evidence log + abuse-report drafts |
 | `static` | planned | Reverse-proxy cache + static file serving |
 | `stats` | planned | Visitor counts with no personal data, no cookies, k-anonymity |
 | `ads` | planned | Fast, non-targeted ad serving decided at the edge |

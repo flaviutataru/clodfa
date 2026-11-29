@@ -1,0 +1,108 @@
+import unittest
+
+from shield import Action, Challenger, EvidenceLog, RateLimiter, Shield, ShieldConfig, solve
+
+DAY = 24 * 3600
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1_000_000.0
+
+    def __call__(self):
+        return self.t
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_burst_then_refill(self):
+        c = FakeClock()
+        rl = RateLimiter(rate=1, burst=3, clock=c)
+        self.assertEqual([rl.allow("192.0.2.1") for _ in range(4)], [True, True, True, False])
+        c.t += 1
+        self.assertTrue(rl.allow("192.0.2.1"))
+
+    def test_v6_64_shares_bucket(self):
+        rl = RateLimiter(rate=1, burst=1, clock=FakeClock())
+        self.assertTrue(rl.allow("2001:db8::1"))
+        self.assertFalse(rl.allow("2001:db8::2"))
+
+
+class ChallengeTests(unittest.TestCase):
+    def test_solve_and_verify(self):
+        ch = Challenger(difficulty=8, clock=FakeClock())
+        tok = ch.issue("192.0.2.1")
+        self.assertTrue(ch.verify("192.0.2.1", tok, solve(tok)))
+
+    def test_bound_to_client(self):
+        ch = Challenger(difficulty=8, clock=FakeClock())
+        tok = ch.issue("192.0.2.1")
+        self.assertFalse(ch.verify("192.0.2.2", tok, solve(tok)))
+
+    def test_no_replay_and_expiry(self):
+        c = FakeClock()
+        ch = Challenger(difficulty=8, ttl=10, clock=c)
+        tok = ch.issue("192.0.2.1")
+        n = solve(tok)
+        self.assertTrue(ch.verify("192.0.2.1", tok, n))
+        self.assertFalse(ch.verify("192.0.2.1", tok, n))
+        tok2 = ch.issue("192.0.2.1")
+        c.t += 11
+        self.assertFalse(ch.verify("192.0.2.1", tok2, solve(tok2)))
+
+    def test_wrong_nonce(self):
+        ch = Challenger(difficulty=12, clock=FakeClock())
+        tok = ch.issue("192.0.2.1")
+        import hashlib
+        from shield.challenge import _leading_zero_bits
+        bad = next(str(n) for n in range(1000)
+                   if _leading_zero_bits(hashlib.sha256(f"{tok}:{n}".encode()).digest()) < 12)
+        self.assertFalse(ch.verify("192.0.2.1", tok, bad))
+
+
+class ShieldTests(unittest.TestCase):
+    def setUp(self):
+        self.c = FakeClock()
+        self.s = Shield(ShieldConfig(rate=1, burst=2, strikes_before_ban=2, difficulty=8), clock=self.c)
+
+    def test_first_contact_challenged_then_scrubbed(self):
+        d = self.s.decide("192.0.2.1")
+        self.assertIs(d.action, Action.CHALLENGE)
+        d2 = self.s.decide("192.0.2.1", challenge_token=d.challenge_token, nonce=solve(d.challenge_token))
+        self.assertIs(d2.action, Action.SCRUB)
+
+    def test_non_browser_goes_to_scrub(self):
+        self.assertIs(self.s.decide("192.0.2.5", is_browser=False).action, Action.SCRUB)
+
+    def test_trusted_goes_direct(self):
+        self.s.decide("192.0.2.1", is_browser=False)
+        self.c.t += 7 * DAY
+        self.assertIs(self.s.decide("192.0.2.1").action, Action.DIRECT)
+
+    def test_flood_gets_banned_and_evidence_kept(self):
+        actions = [self.s.decide("198.51.100.7", is_browser=False).action for _ in range(6)]
+        self.assertIn(Action.DROP, actions)
+        self.assertEqual(self.s.decide("198.51.100.7", is_browser=False).reason, "banned")
+        report = self.s.evidence.draft_report("198.51.100.7", "example.com")
+        self.assertIn("DRAFT", report)
+        self.assertIn("may be spoofed", report)
+
+    def test_trusted_client_loses_trust_on_abuse(self):
+        self.s.decide("192.0.2.9", is_browser=False)
+        self.c.t += 8 * DAY
+        for _ in range(10):
+            self.s.decide("192.0.2.9")
+        self.assertIs(self.s.decide("192.0.2.9").action, Action.DROP)
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_top_and_unknown(self):
+        ev = EvidenceLog(clock=FakeClock())
+        ev.record("192.0.2.1", "rate_limit", "GET", "/")
+        ev.record("192.0.2.1", "rate_limit", "GET", "/login")
+        self.assertEqual(ev.top(1), [("192.0.2.1", 2)])
+        with self.assertRaises(KeyError):
+            ev.draft_report("203.0.113.1", "example.com")
+
+
+if __name__ == "__main__":
+    unittest.main()
