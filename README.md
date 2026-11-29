@@ -93,7 +93,8 @@ elif d.action is Action.TINY:
 | `autoscale` | 📐 Designed | Spin up more shield/scrubbing instances under load |
 | `share` | 📐 Designed | Mutual aid: lend capped capacity to other sites — [design](docs/MUTUAL_AID.md) |
 | `dweb` | 🔬 Researched | IPFS/DNSLink gateway, Tor onion with PoW, Yggdrasil mesh, Nostr relay — [research](docs/DECENTRALIZED.md) |
-| `editor` | 📐 Designed | Visual drag-and-drop pipeline editor with a cost heatmap |
+| `admin` | 📐 Designed | Web administration panel: live dashboard, shield controls, cache/snapshot settings, search sources, self-tuning log with undo |
+| `editor` | 📐 Designed | Visual drag-and-drop pipeline editor with a cost heatmap (part of the admin panel) |
 
 ## Principles
 
@@ -126,7 +127,8 @@ The Python code is the reference implementation and control plane; the productio
 - [ ] Database protocol proxy and page-template learning to speed up queries without code changes
 - [ ] Self-tuning with logged, reversible changes
 - [ ] Rust fast path (eBPF/XDP, io_uring, thread-per-core)
-- [ ] One-command installer and dashboard
+- [ ] Web administration panel (local-only by default, 2FA)
+- [ ] One-command installer
 
 The full design (in French) is in [`docs/PROJECT.md`](docs/PROJECT.md).
 

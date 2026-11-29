@@ -63,7 +63,8 @@ python -m core optimize examples/shield_pipeline.yaml
    under load (95% on / 80% off, per-page "always" option).
 4. Real-time search module (embedded Tantivy-style index; sources: DB table, files, served pages;
    change detection: replication stream / ping / poll).
-5. Later: DB protocol proxy, template/footprint learning per URL mask and language, self-tuning
+5. Web admin panel (`admin`, PROJECT.md §17): local-only by default, 2FA, signed admin API.
+6. Later: DB protocol proxy, template/footprint learning per URL mask and language, self-tuning
    with logged, reversible changes, Rust fast path, one-command installer.
 
 ## Conventions

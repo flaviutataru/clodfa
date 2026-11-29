@@ -295,3 +295,26 @@ search:
 ## 16. Continuer le projet
 
 Le dépôt contient `CLAUDE.md`, un fichier de reprise : une session Claude Code (sur un serveur ou dans Termux) le lit en premier, puis ce document, puis le code. Lire **ce document avant le code**, pour avoir toute la vision avant de toucher à quoi que ce soit.
+
+---
+
+## 17. Interface d'administration web (`admin`)
+
+Le cœur fournit une **interface web d'administration**, pour configurer et surveiller Clodfa sans toucher un fichier.
+
+**Ce qu'on y voit et fait :**
+- **Tableau de bord en direct** : requêtes par seconde, décisions du bouclier (direct, filtrage, puzzle, bloqué), charge, taux de réussite du cache.
+- **Bouclier** : principaux attaquants, bannissements en cours (débannir en un clic), listes blanche et noire, **brouillons de signalement d'abus** à relire puis envoyer.
+- **Cache et instantanés** : choisir par page « instantané sous charge » ou « toujours », vider le cache, voir les seuils (95 % / 80 %).
+- **Recherche** : sources indexées (table, dossier, pages), état de l'index, test de recherche.
+- **Auto-optimisation** : journal de chaque changement automatique, avec bouton **annuler**.
+- **Préréglages** (WordPress, site statique…) et **éditeur visuel** des pipelines (le module `editor` vit ici).
+- **Modules** : activer ou désactiver `static`, `search`, `stats`, `share`, `dweb`…
+
+**Sécurité (l'interface est une cible) :**
+- Écoute par défaut **uniquement en local** (`127.0.0.1`) ; accès distant via tunnel SSH ou derrière le bouclier, sur demande explicite.
+- Connexion obligatoire, **double authentification**, sessions courtes, journal des actions des administrateurs.
+- L'interface passe elle-même par le bouclier (limitation, puzzle) et ne parle au cœur que par une API signée.
+- Toute modification de config est validée (règles vert/rouge) avant d'être appliquée, et peut être annulée.
+
+**Technique** : une petite page web (React + React Flow pour l'éditeur) servie par Clodfa, au-dessus d'une API d'administration locale ; la même API sert à l'outil en ligne de commande.
