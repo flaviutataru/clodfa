@@ -28,7 +28,7 @@ layered cache, built-in search) at https://github.com/flaviutataru/clodfa.
 
 ## 2. What Clodfa is
 
-A layer you put in front of any web server to **protect** it (shield), **speed it up** (layered cache, snapshots under load) and **search** it (built-in real-time index), self-hosted, free, MIT licence. Built as a tiny core plus optional modules; install only what you need. Aimed at small sites and small hosts that can't afford big commercial edge networks or a DevOps team.
+A layer you put in front of any web server to **protect** it (shield), **speed it up** (layered cache, snapshots under load) and **search** it (built-in real-time index), self-hosted, free, MIT licence. Built as a tiny core plus optional modules; install only what you need. For every website, whatever its size or budget: people choose it because it's better (free, open source, all in one, running on their own server so their data stays theirs), not because it's cheaper.
 
 Priorities, in order: **1. shield**, 2. speed (cache, snapshots), 3. search and query acceleration, 4. dead-simple setup.
 

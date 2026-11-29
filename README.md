@@ -2,7 +2,7 @@
 
 # Clodfa
 
-**The self-hosted edge layer that protects, accelerates and lightens any web server.**
+**The free, self-hosted edge layer that protects, accelerates and searches any website.**
 
 Open source · Self-hosted · Modular · Free
 
@@ -16,9 +16,14 @@ Open source · Self-hosted · Modular · Free
 
 ## Why Clodfa?
 
-Every night, somewhere, a small website goes down. A shop run by one person, a local association, an open source project's docs. Not because the site was bad, but because a botnet decided to knock on its door a million times, or a link went viral and the little server just couldn't keep up. Big companies pay for an army of machines to stand in front of them. Small ones are left alone.
+Every website eventually meets the same problems: a botnet knocking a million times, a link going viral, pages too slow for visitors and search engines, database search that crawls, and configuration nobody has time to get right. Today the answer is either a closed commercial edge network that sits between you and your visitors, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
 
-Clodfa exists so they aren't. It wasn't born on a whiteboard: it started from real problems met over years of running small hosting businesses and many websites — DDoS attacks taking sites offline, slow database search, pages too slow for visitors and search engines, and configuration nobody had time to get right. Every module answers one of those problems. Small sites and small hosts face the same problems as big ones — attacks, slow pages, slow database search, traffic spikes — but without a DevOps team. Today the answer is either a closed commercial edge network, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
+Clodfa wasn't born on a whiteboard: it started from real problems met over years of running hosting businesses and many websites, and every module answers one of them. It's meant for **every website, whatever its size or budget**: you choose it not because it's cheaper, but because it's better for you:
+
+- **Free and open source** (MIT): no subscription, no lock-in, every line of code readable.
+- **Yours**: it runs on your own server, so your traffic and your visitors' data never pass through a third party.
+- **All in one**: protection, caching and search in one coherent tool instead of five.
+- **Built to be the better choice**: aiming at 1.3× the speed of the best-tuned Nginx on real sites, and staying up when others fall over.
 
 Clodfa aims to be **one coherent, self-hosted layer** you put in front of your server:
 
@@ -26,12 +31,12 @@ Clodfa aims to be **one coherent, self-hosted layer** you put in front of your s
 - ⚡ **Speed** *(planned)* — layered caching, snapshots under load, self-learning static delivery.
 - 🔎 **Search** *(planned)* — a built-in, real-time full-text index, no separate search cluster.
 - 🧠 **Self-tuning** *(planned)* — learns your site's traffic and fixes weak configuration on its own.
-- 🤝 **Mutual aid** *(planned)* — strong servers can lend spare capacity to weak sites and open source projects.
+- 🤝 **Mutual aid** *(planned)* — servers can lend spare capacity to each other and to open source projects.
 - 🧩 **Modular** — a tiny core; install only the modules you need.
 
 ## 🙌 We're looking for contributors
 
-The design is ready and the first pieces work. The goal now is to **gather as many contributors as possible and build it fast**, so that small sites get real protection sooner. You don't need to know the whole project to help:
+The design is ready and the first pieces work. The goal now is to **gather as many contributors as possible and build it fast**, so that every site can have it sooner. You don't need to know the whole project to help:
 
 - **Rust developers** — the production server (core + shield first)
 - **Networking and security people** — eBPF/XDP, TLS, attack testing, reviewing the shield
