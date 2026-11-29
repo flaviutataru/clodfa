@@ -146,7 +146,7 @@ Reproduce with `python bench/bench.py`. Goals for the future Rust server, compar
 - [ ] Plugins in any language (WebAssembly sandbox or external hook)
 - [ ] Config importer: migrate from Nginx, Apache, Varnish or HAProxy in one command
 - [ ] Web administration panel (local-only by default, 2FA)
-- [ ] Packages: `apt install clodfa` (Debian/Ubuntu), `dnf install clodfa` (CentOS/RHEL/Fedora), one-command script, Docker image
+- [ ] Packages: `apt install clodfa` (Debian/Ubuntu), `dnf install clodfa` (CentOS/RHEL/Fedora), one-command script, Docker image — install only what you need (`--with shield,cache`, one package per module; unused modules aren't even compiled)
 
 Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md).
 

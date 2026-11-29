@@ -322,7 +322,7 @@ Le cœur fournit une **interface web d'administration**, pour configurer et surv
 - L'interface passe elle-même par le bouclier (limitation, puzzle) et ne parle au cœur que par une API signée.
 - Toute modification de config est validée (règles vert/rouge) avant d'être appliquée, et peut être annulée.
 
-**Profileur visuel du pipeline (glisser-déposer + carte de chaleur)** : toutes les fonctions qui servent une requête sont affichées **sous les yeux**, dans une seule vue, chacune colorée selon sa charge mesurée (vert = pas cher, rouge = cher) avec son temps et son taux de sortie. On **réordonne à la souris** ; l'outil recalcule aussitôt le coût moyen (avant / après) et marque en rouge tout ordre invalide (une donnée requise pas encore produite, ou une règle de sécurité violée). Le cœur propose l'ordre optimal automatiquement ; l'humain voit pourquoi et peut le corriger. Prototype : `editor/prototype.html`.
+**Profileur visuel du pipeline (glisser-déposer + carte de chaleur)** : toutes les fonctions qui servent une requête sont affichées **sous les yeux**, dans une seule vue, chacune colorée selon sa charge mesurée (vert = pas cher, rouge = cher) avec son temps et son taux de sortie. On **réordonne à la souris** ; l'outil recalcule aussitôt le coût moyen (avant / après) et marque en rouge tout ordre invalide (une donnée requise pas encore produite, ou une règle de sécurité violée). Les blocs dont l'ordre est imposé (on ne peut pas servir le HTML avant la requête qui le remplit) apparaissent **verrouillés** ; seuls les blocs indépendants se déplacent librement. Le cœur propose l'ordre optimal automatiquement ; l'humain voit pourquoi et peut le corriger. Prototype : `editor/prototype.html`.
 
 **Technique** : une petite page web (React + React Flow pour l'éditeur) servie par Clodfa, au-dessus d'une API d'administration locale ; la même API sert à l'outil en ligne de commande.
 
@@ -341,6 +341,7 @@ Le cœur fournit une **interface web d'administration**, pour configurer et surv
 - **CentOS / RHEL / Rocky / Alma / Fedora** : paquet `.rpm` et dépôt yum/dnf → `dnf install clodfa`.
 - Plus un **script d'installation en une commande** et une **image Docker**.
 - Service **systemd** prêt, config par défaut sûre, mises à jour par le gestionnaire de paquets.
+- **Installer seulement ce dont on a besoin** : un paquet de base minuscule (`clodfa-core` + `clodfa-shield`) et un paquet par module (`clodfa-cache`, `clodfa-search`, `clodfa-admin`…), ou des options à l'installation : `install.sh --with shield,cache` ; `--minimal` pour le bouclier seul. Côté Rust, chaque module est une *feature* Cargo : ce qui n'est pas choisi n'est **même pas compilé**, donc ni poids, ni mémoire, ni surface d'attaque en plus. On peut ajouter un module plus tard (`apt install clodfa-search`) sans réinstaller.
 
 ### 18.3 Plugins dans n'importe quel langage
 - Le cœur reste rapide et sûr en Rust, mais chacun peut écrire ses **modules personnalisés** dans le langage de son choix.
