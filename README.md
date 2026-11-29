@@ -1,55 +1,139 @@
+<div align="center">
+
 # Clodfa
 
-**A self-hosted, open source edge layer you put in front of any web server to protect it, speed it up and cut its costs.**
+**The self-hosted edge layer that protects, accelerates and lightens any web server.**
 
-Clodfa is built as **one small core** plus **optional modules**. You install only what you need.
+Open source · Self-hosted · Modular · Free
 
+[Why](#why-clodfa) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Contributing](#contributing)
 
-## The core idea: early-exit pipelines
+</div>
 
-A request goes through a series of stages. Cheap stages go first; as soon as one stage decides, the request exits. The heavy machinery only runs when the light passes could not decide.
+---
 
-The `core` engine lets you:
+> **Status: early stage (pre-alpha).** The pipeline engine and the core of the anti-DDoS shield work and are tested. Most other modules are designed but not built yet. Not ready for production — ideal for contributors.
 
-- declare stages with what they **require**, what they **provide** and what they **cost**,
-- check that an order is **valid** (local parent/child rules + global invariants),
-- compute the **expected cost** of an order from measured exit rates,
-- find the **cheapest valid order**.
+## Why Clodfa?
 
-Every Clodfa module (shield, cache, stats, ads) is a pipeline built on this core.
+Small sites and small hosts face the same problems as big ones — attacks, slow pages, slow database search, traffic spikes — but without a DevOps team. Today the answer is either a closed commercial edge network, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
+
+Clodfa aims to be **one coherent, self-hosted layer** you put in front of your server:
+
+- 🛡️ **Shield** — absorbs DDoS and abusive traffic, cheapest checks first.
+- ⚡ **Speed** — layered caching, snapshots under load, self-learning static delivery.
+- 🔎 **Search** — a built-in, real-time full-text index, no separate search cluster.
+- 🧠 **Self-tuning** — learns your site's traffic and fixes weak configuration on its own.
+- 🤝 **Mutual aid** — strong servers can lend spare capacity to weak sites and open source projects.
+- 🧩 **Modular** — a tiny core; install only the modules you need.
+
+## How it works
+
+Everything in Clodfa is an **early-exit pipeline**: a request goes through a series of stages, cheap ones first. As soon as a stage can decide, the request exits; the expensive machinery only runs when the light checks couldn't decide.
+
+```mermaid
+flowchart LR
+    R([Request]) --> B{Banned?}
+    B -- yes --> X[Tiny 503 page]
+    B -- no --> L{Over rate limit?}
+    L -- yes --> X
+    L -- no --> T{Trusted 7+ days?}
+    T -- yes --> M[(Main server)]
+    T -- no --> C{Browser with valid pass?}
+    C -- no --> P[Light proof-of-work]
+    C -- yes --> S[Scrubbing node] --> M
+```
+
+The **core engine** lets you declare each stage's inputs, outputs, cost and exit rate, checks that an ordering is valid, and finds the cheapest valid order automatically:
+
+```text
+$ python -m core optimize examples/shield_pipeline.yaml
+Declared order: normalize_ip -> parse_request -> deep_inspection -> rate_limit -> challenge -> banlist -> trusted_fast_path  cost 449.616
+Best order:     normalize_ip -> banlist -> trusted_fast_path -> rate_limit -> parse_request -> challenge -> deep_inspection  cost 104.514
+Saving: 76.8% per request
+```
+
+## Quick start
+
+Requires Python 3.10+.
+
+```bash
+git clone https://github.com/<owner>/clodfa.git
+cd clodfa
+pip install pyyaml                                  # optional, for YAML pipelines
+python -m unittest discover -s tests -t .           # run the test suite
+python -m core check examples/shield_pipeline.yaml  # validate a pipeline
+python -m core optimize examples/shield_pipeline.yaml
+```
+
+Using the shield from Python:
+
+```python
+from shield import Shield, Action, TINY_503
+
+shield = Shield()
+d = shield.decide("203.0.113.7", method="GET", path="/", is_browser=True)
+
+if d.action is Action.CHALLENGE:
+    ...  # send the light proof-of-work page with d.challenge_token
+elif d.action is Action.TINY:
+    ...  # send TINY_503 (a few bytes, SEO-safe)
+```
 
 ## Modules
 
 | Module | Status | What it does |
 |---|---|---|
-| `core` | Phase 0 — working | Pipeline declaration, validation, cost model, optimizer |
-| `shield` | Phase 1 — in progress | Anti-DDoS decision pipeline: 7-day trust store, IPv6 /64 grouping, rate limiter, browser proof-of-work challenge, evidence log + abuse-report drafts |
-| `static` | planned | Reverse-proxy cache + static file serving |
-| `stats` | planned | Visitor counts with no personal data, no cookies, k-anonymity |
-| `ads` | planned | Fast, non-targeted ad serving decided at the edge |
-| `autoscale` | planned | Spin up more shield instances under load (multi-node) |
-| `editor` | planned | Visual drag-and-drop editor with cost heatmap |
-| `dweb` | researched | Decentralized options: IPFS/DNSLink gateway, Tor onion with PoW, Yggdrasil mesh, Nostr relay (see `docs/DECENTRALIZED.md`) |
-| `share` | designed | Mutual aid: strong servers lend capped capacity to weak ones (see `docs/MUTUAL_AID.md`) |
+| `core` | ✅ Working | Pipeline declaration, validation (green/red links, presence, no cycles), cost model, exact optimizer |
+| `shield` | 🚧 Core working | 7-day trust, IPv6 /64 grouping, rate limiting, browser proof-of-work with per-browser pass, abuse-report drafts, memory-bounded under floods |
+| `static` | 📐 Designed | Layered cache (in-process → Redis → app), request coalescing, grace mode, snapshots under load |
+| `search` | 📐 Designed | Embedded real-time full-text index fed by your database, files or served pages |
+| `stats` | 📐 Designed | Visitor counts with no personal data and no cookies (k-anonymity) |
+| `ads` | 📐 Designed | Fast, non-targeted ad serving decided at the edge |
+| `autoscale` | 📐 Designed | Spin up more shield/scrubbing instances under load |
+| `share` | 📐 Designed | Mutual aid: lend capped capacity to other sites — [design](docs/MUTUAL_AID.md) |
+| `dweb` | 🔬 Researched | IPFS/DNSLink gateway, Tor onion with PoW, Yggdrasil mesh, Nostr relay — [research](docs/DECENTRALIZED.md) |
+| `editor` | 📐 Designed | Visual drag-and-drop pipeline editor with a cost heatmap |
 
-## Quick start
+## Principles
 
-```bash
-pip install pyyaml   # optional, for YAML pipelines (JSON works without it)
-python -m core check examples/shield_pipeline.yaml
-python -m core optimize examples/shield_pipeline.yaml
-python -m unittest discover -s tests
-```
+- **Defend, never retaliate.** The shield passes, blocks, challenges or slows down. It never sends traffic back at a source address — attacking addresses usually belong to innocent infected machines or are spoofed.
+- **Stay up for search engines.** Blocked requests get a tiny `503 + Retry-After`, so crawlers see "busy", not "gone".
+- **Unknown visitors cost nothing.** No state is created until a client passes a check; every table is capped.
+- **Trust is earned slowly, revoked instantly.**
+- **Privacy by design.** Aggregates only, no tracking cookies, each install keeps its own private data.
+- **Light enough to adopt.** A tool meant to save resources must be cheap to run.
+- **Easy for beginners.** Safe defaults, presets, plain-language errors, one-command install (planned).
 
-## Shield safety principles
+## Performance (reference implementation)
 
-- The shield **passes, drops, refuses or slows down**. It never redirects traffic at an attacker's address: source addresses are often spoofed, and you would hit an innocent machine.
-- Filter as low as possible (firewall / kernel) so the flood never reaches the application.
-- Trust is **earned slowly** (7 days of good behaviour) and **revoked instantly** on the first abuse.
-- Report, don't retaliate: collect evidence and report to the host's abuse contact, a CERT or AbuseIPDB, after a human review.
+The Python code is the reference implementation and control plane; the production fast path is planned in Rust with eBPF/XDP and io_uring.
 
-See `docs/PROJECT.md` for the full design document.
+| Benchmark (single core) | Result |
+|---|---|
+| Shield decisions, normal traffic | ~870,000 / s |
+| Shield decisions, flood of new sources | ~17,000 / s, no trust state created |
+| IP parsing (cached) | ~0.2 µs |
+
+## Roadmap
+
+- [x] Core pipeline engine and optimizer
+- [x] Shield: trust store, rate limiter, proof-of-work challenge, evidence log, tiny 503
+- [ ] Nginx / HAProxy config generator to protect a real server
+- [ ] Signing shield: internal components only accept requests signed by the shield
+- [ ] Layered cache, request coalescing, grace mode, snapshots under load
+- [ ] Real-time search module
+- [ ] Database protocol proxy and page-template learning to speed up queries without code changes
+- [ ] Self-tuning with logged, reversible changes
+- [ ] Rust fast path (eBPF/XDP, io_uring, thread-per-core)
+- [ ] One-command installer and dashboard
+
+The full design (in French) is in [`docs/PROJECT.md`](docs/PROJECT.md).
+
+## Contributing
+
+Contributions are very welcome, especially on the shield, caching and the Rust fast path. See [CONTRIBUTING.md](CONTRIBUTING.md). Found a security issue? Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.
 
 ## License
 
-Apache-2.0
+[Apache-2.0](LICENSE)

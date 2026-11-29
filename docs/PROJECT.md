@@ -246,3 +246,52 @@ Trafic normal : **132 000 → 873 000 décisions/s** par cœur (environ 7×). Pe
 - **Ensuite** : générateur de config Nginx/HAProxy pour protéger un vrai serveur ; bouclier signeur.
 - **Puis** : cache en couches + coalescence + grace mode ; instantanés sous charge ; recherche intégrée.
 - **Plus tard** : proxy BDD et apprentissage par masques d'URL ; auto-optimisation ; chemin rapide Rust + eBPF/XDP ; installeur en une commande.
+
+---
+
+## 15. Suite de la nuit : recherche en temps réel et apprentissage des pages
+
+### 15.1 Livraison statique qui apprend toute seule
+- Le serveur observe quels fichiers et quelles pages sont les plus demandés, garde les plus chauds en mémoire, et ajuste avec le temps la façon la plus rapide de les servir (pages, statique, et publicités).
+- Lien avec `autoscale` et `share` : quand la charge monte, les fichiers chauds peuvent être poussés vers d'autres nœuds.
+
+### 15.2 Indexeur en temps réel (leçon de Sphinx)
+- Avec Sphinx, il fallait **reconstruire les index** régulièrement : lourd, et les données restaient périmées jusqu'à la fin. Aujourd'hui on fait de l'**indexation incrémentale** : seul le document modifié est mis à jour, il devient cherchable en quelques millisecondes (Tantivy, Meilisearch le font).
+- **Chaque installation a son propre index**, privé, construit uniquement à partir des données de ce site. Rien n'est partagé entre sites : rapide, conforme RGPD, aucune fuite d'un site vers un autre.
+- **Sources configurables** : une table de base de données (avec les colonnes à indexer), un dossier de fichiers, ou les pages servies elles-mêmes.
+- **Comment Clodfa apprend qu'une donnée a changé** (au choix du propriétaire, du meilleur au plus simple) :
+  1. le **flux de changements** de la base (réplication MySQL, logical replication PostgreSQL, change streams MongoDB) : mise à jour instantanée ;
+  2. un **ping** léger envoyé par l'application à chaque enregistrement ;
+  3. une **vérification périodique** (« quoi de plus récent depuis la dernière fois ? ») : marche partout.
+
+Exemple de config :
+
+```yaml
+search:
+  sources:
+    - type: mysql
+      table: articles
+      fields: [title, body]
+      id: id
+      changes: replication   # replication | ping | poll
+    - type: files
+      path: /var/www/docs
+      changes: poll
+      every: 30s
+```
+
+### 15.3 Apprendre la forme des pages par différence (empreintes HTML)
+- Clodfa compare dans le temps les pages rendues d'un même masque d'URL. Ce qui ne change jamais = **squelette** (menu, pied de page, blocs de mise en page) ; ce qui change = **contenu réel**, issu des requêtes.
+- Les **empreintes HTML** (structure, `div`, classes) indiquent quels blocs sont statiques et lesquels sont dynamiques, même sur un site à page unique (parallaxe) sans masque d'URL clair.
+- Le squelette peut être mis en cache longtemps (ex. 30 jours) ; seules les zones dynamiques sont indexées et revérifiées.
+- **Piège à éviter** : un bloc peut changer pour d'autres raisons qu'une requête : **langue** (même bloc, texte différent par langue), rafraîchissement d'un cache, publicité, date. Donc l'empreinte est calculée **par URL et par langue**, et un bloc n'est considéré « dynamique de requête » que si son changement suit les paramètres de l'URL.
+- À partir de ces motifs, Clodfa peut deviner quelle requête alimente la page, sans toucher au code.
+
+### 15.4 Corriger une mauvaise configuration
+- Le propriétaire ne fera souvent pas la meilleure config. Le serveur observe le trafic réel et **propose ou applique** de meilleurs réglages (durées de cache, pages à pré-générer, zones à indexer), toujours **journalisés et annulables**, jamais sur les pages liées à un utilisateur connecté.
+
+---
+
+## 16. Continuer le projet
+
+Le dépôt contient `CLAUDE.md`, un fichier de reprise : une session Claude Code (sur un serveur ou dans Termux) le lit en premier, puis ce document, puis le code. Lire **ce document avant le code**, pour avoir toute la vision avant de toucher à quoi que ce soit.
