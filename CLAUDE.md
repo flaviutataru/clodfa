@@ -62,6 +62,9 @@ python -m core optimize examples/shield_pipeline.yaml
   only (internal protocol, secrets, cookie/token formats, order of equal-cost stages, memory
   layout). Visitor-facing behaviour must stay identical; seed stored for reproducible debugging;
   tests must pass across many seeds.
+- Cloud auto-scaling (PROJECT.md §23): optional and OFF by default; activation requires a monthly budget
+  cap and max servers; scale only on shield-cleared traffic, never attack traffic; gradual scale-up,
+  auto scale-down, dry-run, every purchase logged; minimal-scope encrypted API token; providers as plugins.
 - Plugins in any language via WebAssembly (proxy-wasm style) or an external hook; each plugin is a
   pipeline stage declaring requires/provides/cost.
 - Packaging: .deb/apt (Debian/Ubuntu), .rpm/dnf (CentOS/RHEL/Fedora), one-command script, Docker.

@@ -456,3 +456,33 @@ Règle : **la confiance rend les choses moins chères, jamais aveugles.**
 
 ### 22.4 Ce qui ne change pas
 Confiance gagnée lentement, retirée instantanément ; les clients non-navigateurs ne gagnent jamais la confiance par eux-mêmes ; un bannissement l'emporte toujours sur la confiance.
+
+---
+
+## 23. Montée en charge automatique chez les hébergeurs cloud (option)
+
+Le module `autoscale` peut **louer et rendre des serveurs tout seul** via les API des hébergeurs cloud (Hetzner Cloud, OVHcloud, Scaleway…), pour ajouter des nœuds de filtrage ou de cache quand le site grandit, puis les supprimer quand le calme revient.
+
+### Règles (non négociables)
+- **Option désactivée par défaut.** Rien n'est acheté tant que le propriétaire ne l'a pas activée explicitement.
+- **Budget obligatoire.** Impossible d'activer l'option sans un **plafond mensuel** (et un nombre maximum de serveurs). Une fois le plafond atteint, plus aucun achat : Clodfa se rabat sur la dégradation gracieuse (instantanés, cache) et prévient le propriétaire.
+- **On ne mesure que le trafic réel.** La décision se base uniquement sur le trafic que le bouclier a déjà **laissé passer** comme visiteurs réels, jamais sur le trafic d'attaque. Un attaquant ne peut donc pas forcer l'achat de serveurs pour faire payer son attaque.
+- **Garde-fous supplémentaires** : hausse progressive (un serveur à la fois, avec un délai entre deux achats), retrait automatique quand la charge redescend, et si le trafic « réel » monte de façon anormale (par exemple quand le disjoncteur de confiance du §22 a sauté), pas d'achat sans confirmation.
+- **Transparence** : chaque achat et chaque retrait est journalisé avec sa raison et son coût estimé, visible dans l'interface d'administration, avec une notification (e-mail ou autre).
+- **Clés d'API protégées** : un jeton aux droits minimaux (créer et supprimer des serveurs d'un projet dédié, rien d'autre), stocké chiffré.
+- **Mode essai** : `dry-run` qui montre ce qui aurait été acheté, sans rien acheter.
+
+### Exemple de config
+```yaml
+autoscale:
+  enabled: false            # désactivé par défaut
+  provider: hetzner         # hetzner | ovh | scaleway | …
+  budget_per_month: 50 EUR  # obligatoire pour activer
+  max_servers: 4
+  server_type: small        # selon l'hébergeur
+  scale_up_when: cleared_load > 75% for 10m
+  scale_down_when: cleared_load < 30% for 30m
+  dry_run: true
+```
+
+Chaque hébergeur est un **plugin** derrière la même petite interface (créer, lister, supprimer un serveur, prix), donc la communauté peut en ajouter d'autres.

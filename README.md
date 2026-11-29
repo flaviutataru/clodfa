@@ -105,7 +105,7 @@ elif d.action is Action.TINY:
 | `search` | 📐 Designed | Embedded real-time full-text index fed by your database, files or served pages |
 | `stats` | 📐 Designed | Visitor counts with no personal data and no cookies (k-anonymity) |
 | `ads` | 📐 Designed | Fast, non-targeted ad serving decided at the edge |
-| `autoscale` | 📐 Designed | Spin up more shield/scrubbing instances under load |
+| `autoscale` | 📐 Designed | Optional: rent and release servers through cloud APIs (Hetzner, OVHcloud, Scaleway…) under load, scaling only on traffic the shield cleared, with a mandatory budget cap; off by default |
 | `share` | 📐 Designed | Mutual aid: lend capped capacity to other sites — [design](docs/MUTUAL_AID.md) |
 | `dweb` | 🔬 Researched | IPFS/DNSLink gateway, Tor onion with PoW, Yggdrasil mesh, Nostr relay — [research](docs/DECENTRALIZED.md) |
 | `admin` | 📐 Designed | Web administration panel: live dashboard, shield controls, cache/snapshot settings, search sources, self-tuning log with undo |
@@ -176,6 +176,7 @@ Reproduce with `python bench/bench.py`.
 - [ ] Rust core (eBPF/XDP, io_uring, thread-per-core), with the Python suite as the specification
 - [ ] Plugins in any language (WebAssembly sandbox or external hook)
 - [ ] Config importer: migrate from Nginx, Apache, Varnish or HAProxy in one command
+- [ ] Optional cloud auto-scaling (Hetzner, OVHcloud, Scaleway…): off by default, mandatory monthly budget, scales only on real traffic cleared by the shield
 - [ ] Web administration panel (local-only by default, 2FA)
 - [ ] Packages: `apt install clodfa` (Debian/Ubuntu), `dnf install clodfa` (CentOS/RHEL/Fedora), one-command script, Docker image — install only what you need (`--with shield,cache`, one package per module; unused modules aren't even compiled)
 
