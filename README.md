@@ -97,7 +97,7 @@ elif d.action is Action.TINY:
 | `share` | 📐 Designed | Mutual aid: lend capped capacity to other sites — [design](docs/MUTUAL_AID.md) |
 | `dweb` | 🔬 Researched | IPFS/DNSLink gateway, Tor onion with PoW, Yggdrasil mesh, Nostr relay — [research](docs/DECENTRALIZED.md) |
 | `admin` | 📐 Designed | Web administration panel: live dashboard, shield controls, cache/snapshot settings, search sources, self-tuning log with undo |
-| `editor` | 📐 Designed | Visual drag-and-drop pipeline editor with a cost heatmap (part of the admin panel) |
+| `editor` | 🧪 Prototype | Visual drag-and-drop pipeline profiler with a cost heatmap (part of the admin panel) — try [`editor/prototype.html`](editor/prototype.html) |
 
 ## Principles
 
@@ -126,7 +126,7 @@ The Python code is the reference implementation; the production server will be w
 | Shield decisions, flood of new sources | ~16,000 / s, no trust state created |
 | IP parsing (cached) | ~0.2 µs |
 
-Reproduce with `python bench/bench.py`.
+Reproduce with `python bench/bench.py`. Goals for the future Rust server, compared with Nginx, are in [`docs/BENCHMARK_TARGETS.md`](docs/BENCHMARK_TARGETS.md) (targets, not measurements).
 
 ## Roadmap
 

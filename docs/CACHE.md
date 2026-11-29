@@ -124,6 +124,19 @@ Each layer is defined by the same five rules: **what it stores, how big it is, h
 
 ---
 
+## Pluggable layers
+
+Every layer is a **module behind one small interface**, so owners can swap or add layers without touching the rest:
+
+```
+get(key) -> entry | miss        set(key, entry, ttl, tags)
+purge(key | prefix | tag)       stats()
+```
+
+- **L2 backends:** Redis/Valkey (default), Memcached, embedded store, or anything that implements the interface.
+- **Custom layers:** written in any language through the plugin system (WebAssembly or external hook, see PROJECT.md §18.3), e.g. an S3/R2 layer for very large files, or a site-specific fragment cache.
+- **Order:** layers are pipeline stages like everything else (they declare `requires` / `provides` / `cost` / hit rate), so the core can measure them and place a custom layer where it is cheapest.
+
 ## Example configuration
 
 ```yaml
@@ -132,7 +145,7 @@ cache:
     size: 256MB
     max_ttl: 60s
   l2:
-    backend: redis://127.0.0.1:6379   # or "embedded"
+    backend: redis://127.0.0.1:6379   # or memcached://…, embedded, or a plugin
     grace: 1h
   snapshots:
     mode: under_load          # under_load | always | never (per-path override below)

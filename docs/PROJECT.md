@@ -322,6 +322,8 @@ Le cœur fournit une **interface web d'administration**, pour configurer et surv
 - L'interface passe elle-même par le bouclier (limitation, puzzle) et ne parle au cœur que par une API signée.
 - Toute modification de config est validée (règles vert/rouge) avant d'être appliquée, et peut être annulée.
 
+**Profileur visuel du pipeline (glisser-déposer + carte de chaleur)** : toutes les fonctions qui servent une requête sont affichées **sous les yeux**, dans une seule vue, chacune colorée selon sa charge mesurée (vert = pas cher, rouge = cher) avec son temps et son taux de sortie. On **réordonne à la souris** ; l'outil recalcule aussitôt le coût moyen (avant / après) et marque en rouge tout ordre invalide (une donnée requise pas encore produite, ou une règle de sécurité violée). Le cœur propose l'ordre optimal automatiquement ; l'humain voit pourquoi et peut le corriger. Prototype : `editor/prototype.html`.
+
 **Technique** : une petite page web (React + React Flow pour l'éditeur) servie par Clodfa, au-dessus d'une API d'administration locale ; la même API sert à l'outil en ligne de commande.
 
 ---

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clodfa pipeline profiler</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/@tabler/icons-webfont@3/dist/tabler-icons.min.css">
+<style>
+:root{--text-primary:#1f1f1f;--text-secondary:#666;--bg-neutral:#f1efe8;--border:rgba(0,0,0,.1);--radius:8px;--font-mono:ui-monospace,Menlo,monospace;
+--bg-danger:#fcebeb;--text-danger:#a32d2d;--border-danger:#e24b4a;--bg-warning:#faeeda;--text-warning:#854f0b;--bg-success:#eaf3de;--text-success:#3b6d11;--bg:#fff}
+@media (prefers-color-scheme:dark){:root{--text-primary:#eee;--text-secondary:#aaa;--bg-neutral:#2c2c2a;--border:rgba(255,255,255,.12);
+--bg-danger:#501313;--text-danger:#f7c1c1;--bg-warning:#412402;--text-warning:#fac775;--bg-success:#173404;--text-success:#c0dd97;--bg:#191919}}
+body{margin:0 auto;max-width:520px;padding:24px 16px;font-family:system-ui,sans-serif;color:var(--text-primary);background:var(--bg)}
+h1{font-size:22px;font-weight:500;margin:0 0 4px}.sr-only{position:absolute;left:-9999px}
+button{font:inherit;color:inherit;background:transparent;border:.5px solid var(--text-secondary);border-radius:var(--radius);padding:6px 12px;cursor:pointer}
+</style>
+</head>
+<body>
+<h1>Clodfa pipeline profiler</h1>
+<p style="color:var(--text-secondary);font-size:14px;margin:0 0 16px">Prototype of the admin panel's visual profiler, using the example shield pipeline. Reorder stages and watch the heatmap and the average cost per request.</p>
+<h2 class="sr-only">Clodfa pipeline profiler: reorder shield stages and see each stage's cost share as a heatmap and the average cost per request.</h2>
+<style>
+.row{display:flex;align-items:center;gap:8px;padding:8px 10px;border-radius:var(--radius);margin-bottom:6px;border:0.5px solid var(--border)}
+.nm{font-size:14px;font-weight:500;font-family:var(--font-mono)}
+.mt{font-size:12px}
+.bt{width:32px;height:32px;padding:0;display:flex;align-items:center;justify-content:center}
+.hot{background:var(--bg-danger);color:var(--text-danger)}
+.warm{background:var(--bg-warning);color:var(--text-warning)}
+.cool{background:var(--bg-success);color:var(--text-success)}
+.bad{border:1px solid var(--border-danger)}
+</style>
+<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:0 0 1rem">
+<div style="background:var(--bg-neutral);border-radius:var(--radius);padding:12px"><div style="font-size:13px;color:var(--text-secondary)">Avg cost / request</div><div id="cost" style="font-size:24px;font-weight:500">–</div></div>
+<div style="background:var(--bg-neutral);border-radius:var(--radius);padding:12px"><div style="font-size:13px;color:var(--text-secondary)">Best possible</div><div id="best" style="font-size:24px;font-weight:500">–</div></div>
+</div>
+<div id="status" style="font-size:13px;margin:0 0 10px;min-height:18px"></div>
+<div id="list"></div>
+<div style="display:flex;gap:8px;margin:12px 0 4px">
+<button id="opt"><i class="ti ti-wand" aria-hidden="true"></i> Optimize</button>
+<button id="rst"><i class="ti ti-refresh" aria-hidden="true"></i> Reset</button>
+</div>
+<div style="font-size:12px;color:var(--text-secondary);margin-top:8px">Colour = share of total cost (cost × chance the request gets that far). Exit % = requests decided at that stage. Data: examples/shield_pipeline.yaml.</div>
+<script>
+const S={normalize_ip:{r:["src_ip"],p:["client_key"],c:1,e:0},parse_request:{r:["raw_request"],p:["headers"],c:15,e:.01},deep_inspection:{r:["headers","client_key"],p:["verdict"],c:400,e:.3,ch:["challenge","rate_limit"]},rate_limit:{r:["client_key"],p:["rate_checked"],c:5,e:.2},challenge:{r:["client_key","headers"],p:["challenge_passed"],c:60,e:.5},banlist:{r:["client_key"],p:["ban_checked"],c:2,e:.4},trusted_fast_path:{r:["client_key","rate_checked"],p:["trust_checked"],c:2,e:.25}};
+const INIT=["normalize_ip","parse_request","deep_inspection","rate_limit","challenge","banlist","trusted_fast_path"];
+let order=INIT.slice();
+function evalO(o){let have=new Set(["src_ip","raw_request"]),reach=1,total=0,errs=[],parts=[];o.forEach((n,i)=>{const s=S[n];const miss=s.r.filter(x=>!have.has(x));if(miss.length)errs.push(i);if(i>0){const pr=S[o[i-1]];if(pr.ch&&!pr.ch.includes(n))errs.push(i)}const part=s.c*reach;parts.push(part);total+=part;reach*=1-s.e;s.p.forEach(x=>have.add(x))});return{total,errs,parts}}
+function perms(a){if(a.length<2)return[a];let r=[];a.forEach((x,i)=>perms(a.slice(0,i).concat(a.slice(i+1))).forEach(p=>r.push([x].concat(p))));return r}
+let bestO=null,bestC=1e9;perms(INIT).forEach(p=>{const v=evalO(p);if(!v.errs.length&&v.total<bestC){bestC=v.total;bestO=p}});
+document.getElementById("best").textContent=bestC.toFixed(1);
+function draw(){const v=evalO(order),L=document.getElementById("list");L.innerHTML="";order.forEach((n,i)=>{const sh=v.parts[i]/v.total,cls=sh>.4?"hot":sh>.1?"warm":"cool";const d=document.createElement("div");d.className="row "+cls+(v.errs.includes(i)?" bad":"");d.innerHTML='<div style="flex:1;min-width:0"><div class="nm">'+n+'</div><div class="mt">cost '+S[n].c+' · exit '+Math.round(S[n].e*100)+'% · share '+Math.round(sh*100)+'%</div></div>';const u=document.createElement("button");u.className="bt";u.setAttribute("aria-label","Move up");u.innerHTML='<i class="ti ti-arrow-up" aria-hidden="true"></i>';u.onclick=()=>{if(i>0){[order[i-1],order[i]]=[order[i],order[i-1]];draw()}};const w=document.createElement("button");w.className="bt";w.setAttribute("aria-label","Move down");w.innerHTML='<i class="ti ti-arrow-down" aria-hidden="true"></i>';w.onclick=()=>{if(i<order.length-1){[order[i+1],order[i]]=[order[i],order[i+1]];draw()}};d.appendChild(u);d.appendChild(w);L.appendChild(d)});const st=document.getElementById("status"),c=document.getElementById("cost");if(v.errs.length){c.textContent="invalid";st.style.color="var(--text-danger)";st.textContent="Red-outlined stage runs before something it needs."}else{c.textContent=v.total.toFixed(1);st.style.color="var(--text-success)";st.textContent=Math.abs(v.total-bestC)<.01?"This is the cheapest valid order.":"Valid. "+Math.round((1-bestC/v.total)*100)+"% cheaper order exists."}}
+document.getElementById("opt").onclick=()=>{order=bestO.slice();draw()};
+document.getElementById("rst").onclick=()=>{order=INIT.slice();draw()};
+draw();
+</script>
+</body>
+</html>
