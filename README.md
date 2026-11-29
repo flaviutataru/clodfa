@@ -39,7 +39,7 @@ The design is ready and the first pieces work. The goal now is to **gather as ma
 - **Front-end developers** — the admin panel and the visual pipeline profiler ([prototype](editor/prototype.html))
 - **Writers and translators** — the design document is in French and needs an English version
 
-Start with [CONTRIBUTING.md](CONTRIBUTING.md), pick an open question from [`docs/PROJECT.md` §21](docs/PROJECT.md), or help run the [proof of concept](docs/POC_PLAN.md). Paid bounties are planned: see [Funding](#funding-donations-that-pay-contributors).
+Start with [CONTRIBUTING.md](CONTRIBUTING.md) and the ordered task list in [`docs/HANDOFF.md`](docs/HANDOFF.md), pick an open question from [`docs/PROJECT.md` §21](docs/PROJECT.md), or help run the [proof of concept](docs/POC_PLAN.md). Paid bounties are planned: see [Funding](#funding-donations-that-pay-contributors).
 
 ## How it works
 
@@ -79,6 +79,7 @@ pip install pyyaml                                  # needed for YAML pipelines 
 python -m unittest discover -s tests -t .           # run the test suite
 python -m core check examples/shield_pipeline.yaml  # validate a pipeline
 python -m core optimize examples/shield_pipeline.yaml
+cd rust && cargo test                               # Rust shield skeleton
 ```
 
 Using the shield from Python:
@@ -100,7 +101,7 @@ elif d.action is Action.TINY:
 | Module | Status | What it does |
 |---|---|---|
 | `core` | ✅ Working | Pipeline declaration, validation (green/red links, presence, no cycles), cost model, exact optimizer |
-| `shield` | 🚧 Core working | Trust earned over 7 days of activity, IPv6 /64 grouping, rate limiting (one strike per burst), browser proof-of-work with a signed pass cookie, non-browser clients never trusted, abuse-report drafts, memory-bounded under floods |
+| `shield` | 🚧 Core working (Python reference + [Rust skeleton](rust/clodfa-shield)) | Trust earned over 7 days of activity, IPv6 /64 grouping, rate limiting (one strike per burst), browser proof-of-work with a signed pass cookie, non-browser clients never trusted, abuse-report drafts, memory-bounded under floods |
 | `static` | 📐 Designed | Layered cache (static files → in-process → Redis → snapshots → app), request coalescing, grace mode — [design](docs/CACHE.md) |
 | `search` | 📐 Designed | Embedded real-time full-text index fed by your database, files or served pages |
 | `stats` | 📐 Designed | Visitor counts with no personal data and no cookies (k-anonymity) |

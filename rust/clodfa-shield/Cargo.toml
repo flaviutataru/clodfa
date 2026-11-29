@@ -1,0 +1,13 @@
+[package]
+name = "clodfa-shield"
+version = "0.0.1"
+description = "Clodfa anti-DDoS shield: decision pipeline (Rust port of the Python reference)"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hmac = "0.13"
+sha2 = "0.11"
+lru = "0.19"
+getrandom = "0.2"

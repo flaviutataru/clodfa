@@ -1,0 +1,112 @@
+# Clodfa — session handoff
+
+*For any new working session (Claude Code in a terminal, on a server or a PC, or a human contributor). Read this file first, then `CLAUDE.md`, then `docs/PROJECT.md` (French). Technical content only.*
+
+Last updated: 29 November 2026.
+
+---
+
+## 1. Start here (copy-paste prompt for a new Claude Code session)
+
+```text
+You are continuing work on Clodfa, an open source self-hosted edge server (anti-DDoS shield,
+layered cache, built-in search) at https://github.com/flaviutataru/clodfa.
+
+1. Read docs/HANDOFF.md, then CLAUDE.md, then docs/PROJECT.md (French) sections 12-23.
+2. Run both test suites and confirm they pass:
+   python -m unittest discover -s tests -t .      (needs: pip install pyyaml)
+   cd rust && cargo test && cargo clippy --all-targets
+3. Take the first unchecked task in docs/HANDOFF.md section 5. Work on a branch, keep every
+   test green, add tests for every behaviour you add.
+4. Respect the non-negotiable rules in section 4.
+5. When done, update section 5 (tick the task, add notes), commit, push the branch, and write a
+   short report in the format of section 7.
+```
+
+---
+
+## 2. What Clodfa is
+
+A layer you put in front of any web server to **protect** it (shield), **speed it up** (layered cache, snapshots under load) and **search** it (built-in real-time index), self-hosted, free, MIT licence. Built as a tiny core plus optional modules; install only what you need. Aimed at small sites and small hosts that can't afford big commercial edge networks or a DevOps team.
+
+Priorities, in order: **1. shield**, 2. speed (cache, snapshots), 3. search and query acceleration, 4. dead-simple setup.
+
+---
+
+## 3. Current state
+
+| Area | State | Where |
+|---|---|---|
+| Core pipeline engine (stages with requires/provides/cost/exit rate, validation, exact optimizer, CLI) | ✅ Python, tested | `core/` |
+| Shield, Python reference (trust store, rate limit, PoW challenge + pass cookie, evidence/report drafts, tiny 503, review fixes) | ✅ 49 tests | `shield/`, `tests/` |
+| **Shield, Rust skeleton** (client keys, rate limit, trust **score**, trust **circuit breaker**, challenges, decision pipeline) | ✅ 25 tests, clippy clean, no networking yet | `rust/clodfa-shield/` |
+| Visual pipeline profiler (drag/reorder, heatmap) | 🧪 HTML prototype | `editor/prototype.html` |
+| Layered cache design | 📐 | `docs/CACHE.md` |
+| Proof-of-concept plan (page-learning engine) | 📐 | `docs/POC_PLAN.md` |
+| Benchmark targets vs Nginx/Apache (goals, not measurements) | 📐 | `docs/BENCHMARK_TARGETS.md`, README |
+| Mutual aid between servers, decentralized options, funding | 📐 | `docs/MUTUAL_AID.md`, `docs/DECENTRALIZED.md`, `docs/FUNDING.md` |
+| Independent review: fixes done + 12 open questions | 📋 | `docs/PROJECT.md` §21 |
+| CI (Python + Rust on every push) | ✅ | `.github/workflows/ci.yml` |
+
+### Repo map
+```
+core/            Python pipeline engine          shield/        Python shield (reference = spec)
+tests/           Python tests (49)               rust/          Cargo workspace (clodfa-shield)
+examples/        shield_pipeline.yaml            bench/         python bench/bench.py
+editor/          profiler prototype              docs/          design docs (see table above)
+static/ search/ stats/ ads/ autoscale/ admin/ sdk/ dweb/ share/   planned modules (README stubs)
+```
+
+---
+
+## 4. Non-negotiable rules (decided; don't change without the owner)
+
+1. **Defend, never retaliate.** The shield passes, blocks (tiny 503 or drop), challenges or slows down. It never sends or redirects traffic at a source address, even one identified as attacking (usually innocent infected machines or spoofed; illegal to attack back). Detection by IP class/subnet is fine; the reaction stays defensive.
+2. **Abuse reports are drafts only**, reviewed and sent by a human.
+3. **Unknown clients cost no memory**; every per-client table is capped (LRU).
+4. **Trust makes things cheaper, never blind**: trusted clients keep a (higher) rate limit; non-browser clients never earn trust by themselves; a ban always wins; the trust baseline is learned only in calm periods.
+5. **Never cache or snapshot** pages tied to a logged-in user, carts, forms, or responses with `Set-Cookie` / `private` / `no-store`.
+6. **Privacy**: aggregates only in stats and self-tuning; no tracking cookies (the pass cookie is functional); each install keeps its own private data and search index.
+7. **Optional features stay optional**: cloud auto-scaling is off by default and can't be enabled without a monthly budget cap; scales only on shield-cleared traffic.
+8. **Honest docs**: planned features are marked planned; benchmark numbers are targets until measured with published scripts.
+9. **The Rust server must match the Python reference** behaviour; the Python tests are the spec. Port behaviour, add Rust tests mirroring the Python ones.
+10. **No personal information** in the repo (it's public). Don't add the project's name origin or personal details about anyone.
+
+---
+
+## 5. Task list (in order)
+
+- [ ] **T0. Proof of concept of the page-learning engine** — follow `docs/POC_PLAN.md` exactly (test site with labelled zones, learner, scorecard vs naive and standard caches, then WordPress). Put it in `poc/`. Report the scorecard and apply the stop/continue rule.
+- [ ] **T1. HTTP front for the Rust shield** — new crate `rust/clodfa-proxy`: accept HTTP/1.1 (hyper or similar), call `Shield::decide`, then: `Direct`/`Scrub` → reverse-proxy to a configured upstream; `Challenge` → serve a small page embedding the solver JS (see `shield/challenge.py` `BROWSER_JS`) that posts the nonce back and sets the pass cookie; `Tiny503` → `tiny_503()`; `Drop` → close. Handle `X-Forwarded-For` only from configured trusted proxies. Integration tests with a dummy upstream.
+- [ ] **T2. Persistent shared secret and state** — load the HMAC secret from a file (generate on first run, 0600); persist bans and trust scores across restarts (simple file or embedded store); same secret across workers.
+- [ ] **T3. Hierarchical IPv6 limits** — counters at /64, /56, /48 (and later ASN), plus a global budget for brand-new clients under load (review §21.2 item 2).
+- [ ] **T4. Verified crawlers** — reverse-DNS + forward-confirm (and published ranges) for Googlebot, Bingbot etc.; never challenge or block verified crawlers by mistake, never give them trust automatically either.
+- [ ] **T5. Config generator** — produce Nginx and HAProxy snippets from Clodfa's shield config so it can protect a real server before the Rust proxy is production-ready.
+- [ ] **T6. Layered cache, step 1** — L0 static + L1 in-memory with stale-while-revalidate and request coalescing (`docs/CACHE.md` build order step 1), in Rust.
+- [ ] **T7. Packaging skeleton** — one-command install script, systemd unit, Docker image; Cargo features per module (`--features shield,cache`).
+- [ ] Later: admin panel (§17), real-time search module (§15.2), DB proxy (§12.9, off by default), cloud auto-scaling (§23), eBPF/XDP fast path, config importer (§18.4), moving-target defense experiments (§19.4).
+
+---
+
+## 6. How to work
+
+- **Tests first and always green**: `python -m unittest discover -s tests -t .` and `cd rust && cargo test && cargo clippy --all-targets -- -D warnings && cargo fmt --check`. CI runs the same.
+- **Branches + pull requests** on GitHub (`flaviutataru/clodfa`); small, focused commits with clear messages.
+- **Measure before optimizing**: put benchmark scripts in `bench/`, publish numbers with the script.
+- **Update the docs you change**: README module table/roadmap, this file's section 3 and 5, `CLAUDE.md` if a decision changes.
+- **Ask the owner** before anything irreversible or that changes a section 4 rule.
+
+---
+
+## 7. Report format (paste this back into the main conversation)
+
+```text
+Clodfa session report — <date>
+Task: <T-number and name>
+Branch / PR: <link>
+Done: <3-6 bullet points>
+Tests: Python <n> passing, Rust <n> passing, clippy clean: yes/no
+Decisions made: <any>
+Open questions for the owner: <any>
+Next suggested task: <T-number>
+```

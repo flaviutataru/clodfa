@@ -20,7 +20,7 @@ Read [`README.md`](README.md), [`CLAUDE.md`](CLAUDE.md) (a compact technical han
 - More tests and benchmarks for `core` and `shield`
 - Any open question in [`docs/PROJECT.md` §21](docs/PROJECT.md)
 - The `static` module (layered cache, request coalescing)
-- Starting the Rust core (no Rust code yet: propose a Cargo workspace layout in an issue first)
+- The Rust shield (`rust/clodfa-shield`): next is an HTTP front, see the task list in [`docs/HANDOFF.md`](docs/HANDOFF.md)
 
 ## Guidelines
 
