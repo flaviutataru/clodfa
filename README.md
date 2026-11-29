@@ -16,7 +16,9 @@ Open source · Self-hosted · Modular · Free
 
 ## Why Clodfa?
 
-Small sites and small hosts face the same problems as big ones — attacks, slow pages, slow database search, traffic spikes — but without a DevOps team. Today the answer is either a closed commercial edge network, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
+Every night, somewhere, a small website goes down. A shop run by one person, a local association, an open source project's docs. Not because the site was bad, but because a botnet decided to knock on its door a million times, or a link went viral and the little server just couldn't keep up. Big companies pay for an army of machines to stand in front of them. Small ones are left alone.
+
+Clodfa exists so they aren't. Small sites and small hosts face the same problems as big ones — attacks, slow pages, slow database search, traffic spikes — but without a DevOps team. Today the answer is either a closed commercial edge network, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
 
 Clodfa aims to be **one coherent, self-hosted layer** you put in front of your server:
 
@@ -104,11 +106,13 @@ elif d.action is Action.TINY:
 - **Trust is earned slowly, revoked instantly.**
 - **Privacy by design.** Aggregates only, no tracking cookies, each install keeps its own private data.
 - **Light enough to adopt.** A tool meant to save resources must be cheap to run.
-- **Easy for beginners.** Safe defaults, presets, plain-language errors, one-command install (planned).
+- **Easy for beginners.** Safe defaults, presets, plain-language errors, one-command install, and a config importer so nobody has to rewrite their Nginx or Apache setup (planned).
+- **Open to every language.** A fast, safe Rust core, with plugins you can write in any language.
+- **Servers helping servers.** Those with spare power can lend it to those without.
 
 ## Performance (reference implementation)
 
-The Python code is the reference implementation and control plane; the production fast path is planned in Rust with eBPF/XDP and io_uring.
+The Python code is the reference implementation; the production server will be written in **Rust** (near-C speed with memory safety, which matters for software that faces attackers), with eBPF/XDP and io_uring.
 
 | Benchmark (single core) | Result |
 |---|---|
@@ -126,9 +130,11 @@ The Python code is the reference implementation and control plane; the productio
 - [ ] Real-time search module
 - [ ] Database protocol proxy and page-template learning to speed up queries without code changes
 - [ ] Self-tuning with logged, reversible changes
-- [ ] Rust fast path (eBPF/XDP, io_uring, thread-per-core)
+- [ ] Rust core (eBPF/XDP, io_uring, thread-per-core), with the Python suite as the specification
+- [ ] Plugins in any language (WebAssembly sandbox or external hook)
+- [ ] Config importer: migrate from Nginx, Apache, Varnish or HAProxy in one command
 - [ ] Web administration panel (local-only by default, 2FA)
-- [ ] One-command installer
+- [ ] Packages: `apt install clodfa` (Debian/Ubuntu), `dnf install clodfa` (CentOS/RHEL/Fedora), one-command script, Docker image
 
 The full design (in French) is in [`docs/PROJECT.md`](docs/PROJECT.md).
 

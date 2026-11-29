@@ -318,3 +318,32 @@ Le cœur fournit une **interface web d'administration**, pour configurer et surv
 - Toute modification de config est validée (règles vert/rouge) avant d'être appliquée, et peut être annulée.
 
 **Technique** : une petite page web (React + React Flow pour l'éditeur) servie par Clodfa, au-dessus d'une API d'administration locale ; la même API sert à l'outil en ligne de commande.
+
+---
+
+## 18. Décisions techniques : langage, paquets, plugins, migration
+
+### 18.1 Le cœur sera écrit en Rust
+- Le code Python actuel reste le **modèle de référence** (tests, prototypage des règles) ; le serveur réel sera en **Rust**.
+- Pourquoi : des performances proches du C, avec la **sûreté mémoire** en plus. Pour un bouclier exposé aux attaquants, éviter les bugs mémoire (dépassements de tampon, use-after-free) qu'ils exploitent compte plus qu'un léger écart de vitesse.
+- Briques visées : **eBPF/XDP** pour le premier filtre, **io_uring**, un thread par cœur sans partage.
+- Méthode : porter module par module, en gardant les tests Python comme **spécification** (mêmes entrées, mêmes décisions).
+
+### 18.2 Paquets d'installation
+- **Debian / Ubuntu** : paquet `.deb` et dépôt apt → `apt install clodfa`.
+- **CentOS / RHEL / Rocky / Alma / Fedora** : paquet `.rpm` et dépôt yum/dnf → `dnf install clodfa`.
+- Plus un **script d'installation en une commande** et une **image Docker**.
+- Service **systemd** prêt, config par défaut sûre, mises à jour par le gestionnaire de paquets.
+
+### 18.3 Plugins dans n'importe quel langage
+- Le cœur reste rapide et sûr en Rust, mais chacun peut écrire ses **modules personnalisés** dans le langage de son choix.
+- Deux voies :
+  1. **WebAssembly** : le plugin (Rust, Go, C, AssemblyScript, Python compilé…) tourne dans un **bac à sable** chargé par le serveur. C'est l'approche d'Envoy (proxy-wasm). Rapide et isolé : un plugin bogué ne fait pas tomber le serveur.
+  2. **Crochet externe** : Clodfa demande une décision à un petit service local (HTTP ou socket Unix), écrit dans n'importe quel langage. Plus simple, un peu plus lent.
+- Chaque plugin est une **étape du pipeline** : il déclare `requires` / `provides` / `cost` comme les autres, donc l'optimiseur sait où le placer.
+
+### 18.4 Traducteur de configuration (migration en une commande)
+- Clodfa lit la config existante d'**Nginx**, **Apache** (y compris `.htaccess`), **Varnish** (VCL) et **HAProxy**, et la convertit automatiquement : `clodfa import /etc/nginx`.
+- Ce qui ne peut pas être converti est **listé clairement** avec une explication, jamais ignoré en silence.
+- Mode **essai** d'abord : Clodfa montre la config traduite et peut tourner à côté de l'ancien serveur pour comparer les réponses avant de basculer.
+- C'est le plus gros frein au changement de serveur web (la peur de tout réécrire) : le supprimer est la meilleure arme d'adoption.

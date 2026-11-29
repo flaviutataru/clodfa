@@ -50,8 +50,14 @@ python -m core optimize examples/shield_pipeline.yaml
   tracking (the shield's pass cookie is functional, not tracking). Each install keeps its own
   private search index.
 - Never cache or snapshot pages tied to a logged-in user, carts, forms.
-- Python is the reference implementation and control plane; the hot path will be Rust + eBPF/XDP
-  + io_uring, thread-per-core.
+- **The real server is written in Rust** (owner's decision). Python is the reference implementation:
+  port module by module and keep the Python tests as the spec (same inputs, same decisions).
+  Hot path: eBPF/XDP + io_uring, thread-per-core.
+- Plugins in any language via WebAssembly (proxy-wasm style) or an external hook; each plugin is a
+  pipeline stage declaring requires/provides/cost.
+- Packaging: .deb/apt (Debian/Ubuntu), .rpm/dnf (CentOS/RHEL/Fedora), one-command script, Docker.
+- Config importer: `clodfa import` for Nginx, Apache (.htaccess), Varnish VCL, HAProxy; list what
+  can't be converted, dry-run first.
 - One repo, one core, modules in folders. License MIT.
 
 ## Next steps (from docs/PROJECT.md §14)
@@ -64,8 +70,9 @@ python -m core optimize examples/shield_pipeline.yaml
 4. Real-time search module (embedded Tantivy-style index; sources: DB table, files, served pages;
    change detection: replication stream / ping / poll).
 5. Web admin panel (`admin`, PROJECT.md §17): local-only by default, 2FA, signed admin API.
-6. Later: DB protocol proxy, template/footprint learning per URL mask and language, self-tuning
-   with logged, reversible changes, Rust fast path, one-command installer.
+6. Start the Rust core (`clodfa-rs/` or a Cargo workspace), porting core + shield first.
+7. Later: DB protocol proxy, template/footprint learning per URL mask and language, self-tuning
+   with logged, reversible changes, config importer, plugin system, apt/rpm packages.
 
 ## Conventions
 
