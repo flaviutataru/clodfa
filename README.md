@@ -58,7 +58,7 @@ Saving: 76.8% per request
 Requires Python 3.10+.
 
 ```bash
-git clone https://github.com/<owner>/clodfa.git
+git clone https://github.com/flaviutataru/clodfa.git
 cd clodfa
 pip install pyyaml                                  # optional, for YAML pipelines
 python -m unittest discover -s tests -t .           # run the test suite

@@ -5,7 +5,7 @@ Thanks for your interest! Clodfa is at an early stage, so it's a great time to s
 ## Getting started
 
 ```bash
-git clone https://github.com/<owner>/clodfa.git
+git clone https://github.com/flaviutataru/clodfa.git
 cd clodfa
 pip install pyyaml
 python -m unittest discover -s tests -t .
