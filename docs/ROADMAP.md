@@ -88,4 +88,4 @@ The first release someone can put in front of their server.
 
 - **Funding:** open the Open Collective fund; label first `bounty` issues with clear acceptance criteria (`docs/FUNDING.md`)
 - **Community:** good first issues, English translation of `docs/PROJECT.md`, launch posts once v0.1 works
-- **Learning from existing servers:** design notes on how Nginx, Apache, Varnish, HAProxy, Caddy, Envoy and Pingora solve the same problems; we study ideas and write our own code
+- **Learning from existing servers:** [`LEARNING_FROM_SERVERS.md`](LEARNING_FROM_SERVERS.md), how Nginx, Apache, Varnish, HAProxy, Caddy, Envoy and Pingora solve the same problems; we study ideas and write our own code

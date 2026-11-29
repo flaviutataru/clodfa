@@ -172,7 +172,7 @@ Reproduce with `python bench/bench.py`.
 - [ ] **M6 v0.5 Together** — mutual aid, optional cloud auto-scaling, plugins in any language, decentralized options
 - [ ] **M7 v1.0 Solid** — eBPF/XDP fast path, security audit, full benchmark report
 
-Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md).
+Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md), [`docs/LEARNING_FROM_SERVERS.md`](docs/LEARNING_FROM_SERVERS.md) (what we learn from Nginx, Apache, Varnish, HAProxy, Caddy, Envoy, Pingora).
 
 ## Funding: donations that pay contributors
 

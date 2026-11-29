@@ -12,7 +12,8 @@ Last updated: 29 November 2026.
 You are continuing work on Clodfa, an open source self-hosted edge server (anti-DDoS shield,
 layered cache, built-in search) at https://github.com/flaviutataru/clodfa.
 
-1. Read docs/HANDOFF.md, then CLAUDE.md, then docs/PROJECT.md (French) sections 12-23.
+1. Read docs/HANDOFF.md, then CLAUDE.md, then docs/PROJECT.md (French) sections 12-23, and
+   docs/LEARNING_FROM_SERVERS.md before designing T1/T2/T6 (how existing servers solve them).
 2. Run both test suites and confirm they pass:
    python -m unittest discover -s tests -t .      (needs: pip install pyyaml)
    cd rust && cargo test && cargo clippy --all-targets
@@ -80,7 +81,7 @@ These are the next concrete tasks inside [`docs/ROADMAP.md`](ROADMAP.md) (milest
 
 
 - [ ] **T0. Proof of concept of the page-learning engine** — follow `docs/POC_PLAN.md` exactly (test site with labelled zones, learner, scorecard vs naive and standard caches, then WordPress). Put it in `poc/`. Report the scorecard and apply the stop/continue rule.
-- [ ] **T1. HTTP front for the Rust shield** — new crate `rust/clodfa-proxy`: accept HTTP/1.1 (hyper or similar), call `Shield::decide`, then: `Direct`/`Scrub` → reverse-proxy to a configured upstream; `Challenge` → serve a small page embedding the solver JS (see `shield/challenge.py` `BROWSER_JS`) that posts the nonce back and sets the pass cookie; `Tiny503` → `tiny_503()`; `Drop` → close. Handle `X-Forwarded-For` only from configured trusted proxies. Integration tests with a dummy upstream.
+- [ ] **T1. HTTP front for the Rust shield** (read the concurrency, zero-downtime reload and HTTP/2 sections of `LEARNING_FROM_SERVERS.md` first) — new crate `rust/clodfa-proxy`: accept HTTP/1.1 (hyper or similar), call `Shield::decide`, then: `Direct`/`Scrub` → reverse-proxy to a configured upstream; `Challenge` → serve a small page embedding the solver JS (see `shield/challenge.py` `BROWSER_JS`) that posts the nonce back and sets the pass cookie; `Tiny503` → `tiny_503()`; `Drop` → close. Handle `X-Forwarded-For` only from configured trusted proxies. Integration tests with a dummy upstream.
 - [ ] **T2. Persistent shared secret and state** — load the HMAC secret from a file (generate on first run, 0600); persist bans and trust scores across restarts (simple file or embedded store); same secret across workers.
 - [ ] **T3. Hierarchical IPv6 limits** — counters at /64, /56, /48 (and later ASN), plus a global budget for brand-new clients under load (review §21.2 item 2).
 - [ ] **T4. Verified crawlers** — reverse-DNS + forward-confirm (and published ranges) for Googlebot, Bingbot etc.; never challenge or block verified crawlers by mistake, never give them trust automatically either.
