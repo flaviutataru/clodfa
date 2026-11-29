@@ -6,7 +6,7 @@
 
 Open source · Self-hosted · Modular · Free
 
-[Why](#why-clodfa) · [How it works](#how-it-works) · [Goals vs Nginx](#goals-vs-nginx-targets-not-measurements) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Funding](#funding-donations-that-pay-contributors) · [Contributing](#contributing)
+[Why](#why-clodfa) · [Join us](#-were-looking-for-contributors) · [How it works](#how-it-works) · [Goals vs Nginx](#goals-vs-nginx-targets-not-measurements) · [Quick start](#quick-start) · [Modules](#modules) · [Roadmap](#roadmap) · [Funding](#funding-donations-that-pay-contributors) · [Contributing](#contributing)
 
 </div>
 
@@ -18,7 +18,7 @@ Open source · Self-hosted · Modular · Free
 
 Every night, somewhere, a small website goes down. A shop run by one person, a local association, an open source project's docs. Not because the site was bad, but because a botnet decided to knock on its door a million times, or a link went viral and the little server just couldn't keep up. Big companies pay for an army of machines to stand in front of them. Small ones are left alone.
 
-Clodfa exists so they aren't. Small sites and small hosts face the same problems as big ones — attacks, slow pages, slow database search, traffic spikes — but without a DevOps team. Today the answer is either a closed commercial edge network, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
+Clodfa exists so they aren't. It wasn't born on a whiteboard: it started from real problems met over years of running small hosting businesses and many websites — DDoS attacks taking sites offline, slow database search, pages too slow for visitors and search engines, and configuration nobody had time to get right. Every module answers one of those problems. Small sites and small hosts face the same problems as big ones — attacks, slow pages, slow database search, traffic spikes — but without a DevOps team. Today the answer is either a closed commercial edge network, or gluing five tools together (proxy, cache, WAF, search engine, CDN) and maintaining them all.
 
 Clodfa aims to be **one coherent, self-hosted layer** you put in front of your server:
 
@@ -28,6 +28,18 @@ Clodfa aims to be **one coherent, self-hosted layer** you put in front of your s
 - 🧠 **Self-tuning** *(planned)* — learns your site's traffic and fixes weak configuration on its own.
 - 🤝 **Mutual aid** *(planned)* — strong servers can lend spare capacity to weak sites and open source projects.
 - 🧩 **Modular** — a tiny core; install only the modules you need.
+
+## 🙌 We're looking for contributors
+
+The design is ready and the first pieces work. The goal now is to **gather as many contributors as possible and build it fast**, so that small sites get real protection sooner. You don't need to know the whole project to help:
+
+- **Rust developers** — the production server (core + shield first)
+- **Networking and security people** — eBPF/XDP, TLS, attack testing, reviewing the shield
+- **Web and caching experts** — the layered cache, the Nginx/HAProxy config importer
+- **Front-end developers** — the admin panel and the visual pipeline profiler ([prototype](editor/prototype.html))
+- **Writers and translators** — the design document is in French and needs an English version
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md), pick an open question from [`docs/PROJECT.md` §21](docs/PROJECT.md), or help run the [proof of concept](docs/POC_PLAN.md). Paid bounties are planned: see [Funding](#funding-donations-that-pay-contributors).
 
 ## How it works
 
