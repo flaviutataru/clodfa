@@ -161,25 +161,16 @@ Reproduce with `python bench/bench.py`.
 
 ## Roadmap
 
-- [x] Core pipeline engine and optimizer
-- [x] Shield: trust store, rate limiter, proof-of-work challenge, evidence log, tiny 503
-- [ ] Proof of concept of the page-learning engine (the riskiest idea, tested first) — [plan](docs/POC_PLAN.md)
-- [ ] Nginx / HAProxy config generator to protect a real server
-- [ ] Trust as a score (rises slowly, falls fast) with a trust circuit breaker for coordinated attacks
-- [ ] Hierarchical limits for IPv6 (/64, /56, /48), verified crawlers (Googlebot etc.), connection-level limits
-- [ ] Persistent state and a shared secret across workers and restarts
-- [ ] Signing shield: internal components only accept requests signed by the shield
-- [ ] Moving-target defense: per-install seed for internal protocol, secrets, stage order and memory layout
-- [ ] Layered cache, request coalescing, grace mode, snapshots under load
-- [ ] Real-time search module
-- [ ] Database protocol proxy and page-template learning to speed up queries without code changes
-- [ ] Self-tuning with logged, reversible changes
-- [ ] Rust core (eBPF/XDP, io_uring, thread-per-core), with the Python suite as the specification
-- [ ] Plugins in any language (WebAssembly sandbox or external hook)
-- [ ] Config importer: migrate from Nginx, Apache, Varnish or HAProxy in one command
-- [ ] Optional cloud auto-scaling (Hetzner, OVHcloud, Scaleway…): off by default, mandatory monthly budget, scales only on real traffic cleared by the shield
-- [ ] Web administration panel (local-only by default, 2FA)
-- [ ] Packages: `apt install clodfa` (Debian/Ubuntu), `dnf install clodfa` (CentOS/RHEL/Fedora), one-command script, Docker image — install only what you need (`--with shield,cache`, one package per module; unused modules aren't even compiled)
+**Feature freeze:** the idea list is closed; until v1.0 we build only what's already designed. Full plan with exit criteria: [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+- [x] **M0 Foundations** — design, review, Python reference (core + shield), Rust shield skeleton, CI
+- [ ] **M1 Proof of concept** — page-learning engine vs a standard cache ([plan](docs/POC_PLAN.md)), decision gate
+- [ ] **M2 v0.1 Protect a real site** — Rust HTTP front + shield, persistent state, IPv6 hierarchy, verified crawlers, connection-level defenses, ACME, install script
+- [ ] **M3 v0.2 Fast** — layered cache, coalescing, snapshots under load, real benchmarks vs Nginx and Apache
+- [ ] **M4 v0.3 Easy** — admin panel, visual profiler, presets, config importer, apt/dnf packages, modular install, install website wizard
+- [ ] **M5 v0.4 Search** — real-time search, page learning (if M1 passes), optional DB proxy, self-tuning
+- [ ] **M6 v0.5 Together** — mutual aid, optional cloud auto-scaling, plugins in any language, decentralized options
+- [ ] **M7 v1.0 Solid** — eBPF/XDP fast path, security audit, full benchmark report
 
 Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md).
 

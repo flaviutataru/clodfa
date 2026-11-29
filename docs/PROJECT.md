@@ -245,7 +245,7 @@ Trafic normal : **132 000 → 873 000 décisions/s** par cœur (environ 7×). Pe
 
 ---
 
-## 14. Feuille de route mise à jour
+## 14. Feuille de route mise à jour *(remplacée par `docs/ROADMAP.md`, avec gel des fonctionnalités jusqu'à la v1.0)*
 
 - **Fait** : `core` (Phase 0), cœur du `shield` (confiance, limiteur, puzzle, cookie de passage, preuves, mini-page 503), note de recherche `dweb`, conception de `share`.
 - **Ensuite** : générateur de config Nginx/HAProxy pour protéger un vrai serveur ; bouclier signeur.

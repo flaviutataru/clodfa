@@ -76,6 +76,9 @@ static/ search/ stats/ ads/ autoscale/ admin/ sdk/ dweb/ share/   planned module
 
 ## 5. Task list (in order)
 
+These are the next concrete tasks inside [`docs/ROADMAP.md`](ROADMAP.md) (milestones M1–M2). **Feature freeze:** don't add new features; new ideas go into a GitHub issue labelled `idea`.
+
+
 - [ ] **T0. Proof of concept of the page-learning engine** — follow `docs/POC_PLAN.md` exactly (test site with labelled zones, learner, scorecard vs naive and standard caches, then WordPress). Put it in `poc/`. Report the scorecard and apply the stop/continue rule.
 - [ ] **T1. HTTP front for the Rust shield** — new crate `rust/clodfa-proxy`: accept HTTP/1.1 (hyper or similar), call `Shield::decide`, then: `Direct`/`Scrub` → reverse-proxy to a configured upstream; `Challenge` → serve a small page embedding the solver JS (see `shield/challenge.py` `BROWSER_JS`) that posts the nonce back and sets the pass cookie; `Tiny503` → `tiny_503()`; `Drop` → close. Handle `X-Forwarded-For` only from configured trusted proxies. Integration tests with a dummy upstream.
 - [ ] **T2. Persistent shared secret and state** — load the HMAC secret from a file (generate on first run, 0600); persist bans and trust scores across restarts (simple file or embedded store); same secret across workers.
@@ -83,7 +86,7 @@ static/ search/ stats/ ads/ autoscale/ admin/ sdk/ dweb/ share/   planned module
 - [ ] **T4. Verified crawlers** — reverse-DNS + forward-confirm (and published ranges) for Googlebot, Bingbot etc.; never challenge or block verified crawlers by mistake, never give them trust automatically either.
 - [ ] **T5. Config generator** — produce Nginx and HAProxy snippets from Clodfa's shield config so it can protect a real server before the Rust proxy is production-ready.
 - [ ] **T6. Layered cache, step 1** — L0 static + L1 in-memory with stale-while-revalidate and request coalescing (`docs/CACHE.md` build order step 1), in Rust.
-- [ ] **T7. Packaging skeleton** — one-command install script, systemd unit, Docker image; Cargo features per module (`--features shield,cache`).
+- [ ] **T7. Packaging skeleton** — one-command install script (HTTPS only, signed, checksum published), systemd unit, Docker image; Cargo features per module (`--features shield,cache`).
 - [ ] Later: admin panel (§17), real-time search module (§15.2), DB proxy (§12.9, off by default), cloud auto-scaling (§23), eBPF/XDP fast path, config importer (§18.4), moving-target defense experiments (§19.4).
 
 ---

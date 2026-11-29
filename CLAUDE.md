@@ -38,6 +38,11 @@ python -m unittest discover -s tests -t .
 python -m core optimize examples/shield_pipeline.yaml
 ```
 
+## Feature freeze
+
+The idea list is closed until v1.0 (docs/ROADMAP.md). Build only what is designed; new ideas go into a
+GitHub issue labelled `idea`.
+
 ## Decisions already made (keep them)
 
 - The shield only **passes, blocks, challenges or slows down**. It never sends or redirects
@@ -72,6 +77,8 @@ python -m core optimize examples/shield_pipeline.yaml
 - Config importer: `clodfa import` for Nginx, Apache (.htaccess), Varnish VCL, HAProxy; list what
   can't be converted, dry-run first.
 - One repo, one core, modules in folders. License MIT.
+- Install website (M4): a wizard that outputs a config file and one command to copy; it never connects
+  to the user's server and never asks for SSH keys; script HTTPS-only, signed, checksum shown.
 
 ## Next steps (from docs/PROJECT.md §14 and §20)
 
