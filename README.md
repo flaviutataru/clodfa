@@ -151,6 +151,10 @@ Reproduce with `python bench/bench.py`. Goals for the future Rust server, compar
 
 Design documents: [`docs/PROJECT.md`](docs/PROJECT.md) (full design, in French; section 21 lists the open review findings), [`docs/CACHE.md`](docs/CACHE.md), [`docs/MUTUAL_AID.md`](docs/MUTUAL_AID.md), [`docs/DECENTRALIZED.md`](docs/DECENTRALIZED.md).
 
+## Funding
+
+Want to support Clodfa? Donations will go to a transparent, public fund (Open Collective), never to a person, and pay contributors directly: bounties on specific issues and agreed larger work, priced in public before work starts. See [`docs/FUNDING.md`](docs/FUNDING.md). Not set up yet.
+
 ## Contributing
 
 Contributions are very welcome, especially on the shield, caching and the Rust fast path. See [CONTRIBUTING.md](CONTRIBUTING.md). Found a security issue? Please follow [SECURITY.md](SECURITY.md) instead of opening a public issue.

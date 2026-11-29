@@ -31,6 +31,10 @@ Read [`README.md`](README.md), [`CLAUDE.md`](CLAUDE.md) (a compact technical han
 - **Privacy first**: no personal data in stats or self-tuning; aggregates only.
 - Small, focused pull requests with a clear description are easiest to review.
 
+## Getting paid
+
+Some issues will carry a bounty, and larger work can be funded from the project's public Open Collective. Prices are agreed in public before work starts; see [`docs/FUNDING.md`](docs/FUNDING.md).
+
 ## Reporting bugs and ideas
 
 Open an issue with steps to reproduce (for bugs) or the problem you want to solve (for ideas). For security issues, see [SECURITY.md](SECURITY.md).
