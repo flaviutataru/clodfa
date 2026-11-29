@@ -100,6 +100,7 @@ elif d.action is Action.TINY:
 
 ## Principles
 
+- **Every install is different inside.** Each server derives its own internal protocol, secrets and code paths from a private seed (moving-target defense), so an exploit built against one Clodfa server doesn't work on the next. Visitors see identical, correct behaviour everywhere.
 - **Defend, never retaliate.** The shield passes, blocks, challenges or slows down. It never sends traffic back at a source address — attacking addresses usually belong to innocent infected machines or are spoofed.
 - **Stay up for search engines.** Blocked requests get a tiny `503 + Retry-After`, so crawlers see "busy", not "gone".
 - **Unknown visitors cost nothing.** No state is created until a client passes a check; every table is capped.
@@ -126,6 +127,8 @@ The Python code is the reference implementation; the production server will be w
 - [x] Shield: trust store, rate limiter, proof-of-work challenge, evidence log, tiny 503
 - [ ] Nginx / HAProxy config generator to protect a real server
 - [ ] Signing shield: internal components only accept requests signed by the shield
+- [ ] Moving-target defense: per-install seed for internal protocol, secrets, stage order and memory layout
+- [ ] Proof of concept of the page-learning engine (template vs dynamic zones, per URL and language)
 - [ ] Layered cache, request coalescing, grace mode, snapshots under load
 - [ ] Real-time search module
 - [ ] Database protocol proxy and page-template learning to speed up queries without code changes

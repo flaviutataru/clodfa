@@ -53,6 +53,10 @@ python -m core optimize examples/shield_pipeline.yaml
 - **The real server is written in Rust** (owner's decision). Python is the reference implementation:
   port module by module and keep the Python tests as the spec (same inputs, same decisions).
   Hot path: eBPF/XDP + io_uring, thread-per-core.
+- Moving-target defense (PROJECT.md §19): each install has a private seed that randomizes internals
+  only (internal protocol, secrets, cookie/token formats, order of equal-cost stages, memory
+  layout). Visitor-facing behaviour must stay identical; seed stored for reproducible debugging;
+  tests must pass across many seeds.
 - Plugins in any language via WebAssembly (proxy-wasm style) or an external hook; each plugin is a
   pipeline stage declaring requires/provides/cost.
 - Packaging: .deb/apt (Debian/Ubuntu), .rpm/dnf (CentOS/RHEL/Fedora), one-command script, Docker.
@@ -60,8 +64,9 @@ python -m core optimize examples/shield_pipeline.yaml
   can't be converted, dry-run first.
 - One repo, one core, modules in folders. License MIT.
 
-## Next steps (from docs/PROJECT.md §14)
+## Next steps (from docs/PROJECT.md §14 and §20)
 
+0. FIRST: proof of concept of the page-learning engine (§20) — the riskiest, unproven part.
 1. Nginx/HAProxy config generator so the shield can protect a real server.
 2. Signing shield: HMAC fingerprint on every request it passes; internal parts reject unsigned
    requests; key rotation.

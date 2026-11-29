@@ -347,3 +347,38 @@ Le cœur fournit une **interface web d'administration**, pour configurer et surv
 - Ce qui ne peut pas être converti est **listé clairement** avec une explication, jamais ignoré en silence.
 - Mode **essai** d'abord : Clodfa montre la config traduite et peut tourner à côté de l'ancien serveur pour comparer les réponses avant de basculer.
 - C'est le plus gros frein au changement de serveur web (la peur de tout réécrire) : le supprimer est la meilleure arme d'adoption.
+
+---
+
+## 19. Défense par cible mouvante : chaque installation est différente à l'intérieur
+
+### 19.1 L'idée
+Avec Nginx ou Apache, tous les serveurs du monde font tourner le même code, de la même façon. Un attaquant qui trouve une faille sur l'un l'utilise sur des millions d'autres. Avec Clodfa, **chaque installation génère sa propre empreinte interne** : le comportement vu par le visiteur est identique et correct partout, mais **l'intérieur diffère d'un serveur à l'autre**. Une attaque mise au point contre un serveur ne marche pas telle quelle sur le suivant : l'attaquant doit repartir de zéro à chaque fois. C'est ce qu'on appelle la *moving target defense* (diversité par randomisation).
+
+### 19.2 Ce qui change d'une installation à l'autre
+À l'installation, Clodfa tire une **graine secrète** (seed) propre au serveur. Elle détermine :
+- **Les secrets** : clés HMAC du bouclier signeur, des puzzles et des cookies de passage (déjà par instance dans le code actuel).
+- **Le protocole interne** entre le bouclier et les modules (cache, recherche, application) : noms des en-têtes internes, format et place de l'empreinte de signature, ordre des champs. C'était déjà dans l'idée d'origine : chaque bouclier parle un protocole légèrement différent.
+- **Les formats visibles mais neutres** : nom du cookie de passage, format du jeton de puzzle, chemins internes.
+- **L'ordre des étapes indépendantes** du pipeline : quand plusieurs ordres ont le même coût (ou presque), l'optimiseur en choisit un selon la graine.
+- **La disposition mémoire** : ASLR, allocateur à placement aléatoire, et à terme une **diversité à la compilation** (paquets construits avec des graines différentes, disposition des structures randomisée).
+
+### 19.3 Règles à respecter
+- **Seulement l'intérieur** : réponses HTTP, en-têtes publics et comportement restent identiques et corrects pour chaque visiteur. La randomisation ne doit jamais devenir un bug.
+- **Reproductible** : la graine est stockée (protégée) ; avec elle, l'administrateur ou un développeur peut reproduire exactement le comportement d'un serveur pour déboguer.
+- **Testée** : la suite de tests tourne avec de nombreuses graines différentes et doit donner les mêmes décisions à chaque fois.
+- **Un ralentisseur, pas un mur** : la diversité augmente fortement le coût d'une attaque, mais ne remplace pas un code correct, des mises à jour et la sûreté mémoire de Rust. On fait les deux.
+- **Rotation** : la graine peut être changée (par exemple à chaque mise à jour) sans interruption.
+
+---
+
+## 20. Prochaine étape : une preuve de concept avant l'architecture complète
+
+Une architecture peut sembler parfaite sur le papier et échouer en pratique. On commence donc par **prouver la partie la plus risquée**, celle qui n'a jamais été faite ainsi : le **moteur d'apprentissage des pages** (section 15.3).
+
+Preuve de concept visée :
+1. Servir un petit site de test dynamique (avec une page de recherche `?q=…`, plusieurs langues, un bloc mis en cache longtemps).
+2. Faire passer beaucoup de requêtes et **séparer automatiquement** squelette et zones dynamiques, par URL et par langue.
+3. Mesurer : la part de la page correctement classée, et le gain de vitesse en servant le squelette depuis le cache.
+
+Si ça marche, on fige les interfaces entre modules (bouclier, cache, recherche, plugins) et on ouvre le travail aux contributeurs. Sinon, on l'apprend maintenant, avant d'avoir construit tout le reste.
