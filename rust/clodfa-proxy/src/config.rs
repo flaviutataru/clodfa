@@ -1,0 +1,387 @@
+//! Proxy configuration: a small YAML file plus CLI overrides, validated once at start-up.
+//!
+//! Every error is a plain-language sentence that says what is wrong and how to fix it.
+
+use clodfa_shield::ShieldConfig;
+use hyper::Uri;
+use serde::Deserialize;
+use std::fmt;
+use std::net::{IpAddr, SocketAddr};
+use std::path::Path;
+use std::time::Duration;
+
+/// The raw file format (every field optional; defaults are safe for a small site).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileConfig {
+    /// Address and port to listen on, e.g. `0.0.0.0:8080`.
+    pub listen: String,
+    /// The real web server, e.g. `http://127.0.0.1:8000` (plain HTTP for now).
+    pub upstream: String,
+    /// Proxies/load balancers whose `X-Forwarded-For` we believe: IPs or CIDR ranges.
+    pub trusted_proxies: Vec<String>,
+    /// Proof-of-work difficulty in leading zero bits (16 = about 65 000 hashes, well under a second).
+    pub difficulty: u32,
+    /// Sustained requests per second allowed per client.
+    pub rate: f64,
+    /// Short bursts allowed above the rate.
+    pub burst: f64,
+    /// How long a browser's pass cookie stays valid, in seconds.
+    pub pass_ttl_s: u64,
+    /// `tiny503` (default, SEO-safe "busy" page) or `drop` (close the connection silently).
+    pub block_mode: String,
+    /// Force the `Secure` flag on the pass cookie (set this when TLS is terminated in front).
+    pub secure_cookie: bool,
+    /// Slow clients must send all request headers within this time.
+    pub header_read_timeout_s: u64,
+    /// Largest accepted request header block, in bytes.
+    pub max_header_bytes: usize,
+    /// Largest accepted body on the challenge verification endpoint, in bytes.
+    pub max_verify_body_bytes: usize,
+    /// Time allowed to send the verification body.
+    pub body_read_timeout_s: u64,
+    /// Time allowed for the upstream to start answering.
+    pub upstream_timeout_s: u64,
+    /// Open client connections at most; beyond that new connections wait in the kernel backlog.
+    pub max_connections: usize,
+    /// Clients tracked at most in each shield table (LRU-capped).
+    pub max_tracked: usize,
+}
+
+impl Default for FileConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:8080".into(),
+            upstream: String::new(),
+            trusted_proxies: Vec::new(),
+            difficulty: 16,
+            rate: 10.0,
+            burst: 40.0,
+            pass_ttl_s: 86_400,
+            block_mode: "tiny503".into(),
+            secure_cookie: false,
+            header_read_timeout_s: 10,
+            max_header_bytes: 16 * 1024,
+            max_verify_body_bytes: 1024,
+            body_read_timeout_s: 10,
+            upstream_timeout_s: 30,
+            max_connections: 10_000,
+            max_tracked: 500_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+fn err<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
+    Err(ConfigError(msg.into()))
+}
+
+/// An IP range such as `10.0.0.0/8` or a single address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr {
+    net: IpAddr,
+    prefix: u8,
+}
+
+/// IPv4-mapped IPv6 (`::ffff:1.2.3.4`) is treated as the IPv4 address everywhere.
+pub fn canonical(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
+    }
+}
+
+impl Cidr {
+    pub fn parse(s: &str) -> Result<Self, ConfigError> {
+        let s = s.trim();
+        let (addr, prefix) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let Ok(net) = addr.parse::<IpAddr>().map(canonical) else {
+            return err(format!(
+                "trusted_proxies: '{s}' is not an IP address or range (examples: 10.0.0.1, 10.0.0.0/8, fd00::/8)"
+            ));
+        };
+        let max = if net.is_ipv4() { 32 } else { 128 };
+        let prefix = match prefix {
+            None => max,
+            Some(p) => match p.parse::<u8>() {
+                Ok(p) if p <= max => p,
+                _ => {
+                    return err(format!(
+                        "trusted_proxies: '{s}' has an invalid prefix length (0 to {max} for this address)"
+                    ))
+                }
+            },
+        };
+        Ok(Self { net, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.net, canonical(ip)) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = u32::MAX
+                    .checked_shl(32 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u32::from(n) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = u128::MAX
+                    .checked_shl(128 - u32::from(self.prefix))
+                    .unwrap_or(0);
+                u128::from(n) & mask == u128::from(i) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Validated settings the server runs with.
+#[derive(Debug, Clone)]
+pub struct Settings {
+    pub listen: SocketAddr,
+    /// `http://host:port`, no path.
+    pub upstream: Uri,
+    pub trusted_proxies: Vec<Cidr>,
+    pub shield: ShieldConfig,
+    pub secure_cookie: bool,
+    pub header_read_timeout: Duration,
+    pub max_header_bytes: usize,
+    pub max_verify_body_bytes: usize,
+    pub body_read_timeout: Duration,
+    pub upstream_timeout: Duration,
+    pub max_connections: usize,
+}
+
+impl Settings {
+    pub fn is_trusted_proxy(&self, ip: IpAddr) -> bool {
+        self.trusted_proxies.iter().any(|c| c.contains(ip))
+    }
+}
+
+impl FileConfig {
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            ConfigError(format!(
+                "Could not read the config file '{}': {e}",
+                path.display()
+            ))
+        })?;
+        Self::from_yaml(&text)
+            .map_err(|e| ConfigError(format!("In config file '{}': {}", path.display(), e.0)))
+    }
+
+    pub fn from_yaml(text: &str) -> Result<Self, ConfigError> {
+        if text.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_yaml_ng::from_str(text).map_err(|e| {
+            ConfigError(format!(
+                "{e}. Check the spelling of the setting names (see the crate README for the list)."
+            ))
+        })
+    }
+
+    pub fn validate(&self) -> Result<Settings, ConfigError> {
+        let Ok(listen) = self.listen.trim().parse::<SocketAddr>() else {
+            return err(format!(
+                "listen: '{}' is not an address with a port (example: 0.0.0.0:8080 or [::]:8080)",
+                self.listen
+            ));
+        };
+        if self.upstream.trim().is_empty() {
+            return err(
+                "upstream is missing: say where your real web server is (example: upstream: http://127.0.0.1:8000)",
+            );
+        }
+        let upstream: Uri = match self.upstream.trim().parse() {
+            Ok(u) => u,
+            Err(_) => {
+                return err(format!(
+                    "upstream: '{}' is not a valid URL (example: http://127.0.0.1:8000)",
+                    self.upstream
+                ))
+            }
+        };
+        match upstream.scheme_str() {
+            Some("http") => {}
+            Some("https") => {
+                return err("upstream: https upstreams are not supported yet; point Clodfa at the plain-HTTP port of your web server (usually on 127.0.0.1)")
+            }
+            _ => {
+                return err(format!(
+                    "upstream: '{}' must start with http:// (example: http://127.0.0.1:8000)",
+                    self.upstream
+                ))
+            }
+        }
+        if upstream.authority().is_none() {
+            return err(format!(
+                "upstream: '{}' has no host (example: http://127.0.0.1:8000)",
+                self.upstream
+            ));
+        }
+        if upstream.path_and_query().is_some_and(|p| p.as_str() != "/") {
+            return err(format!(
+                "upstream: '{}' must not contain a path; only scheme, host and port",
+                self.upstream
+            ));
+        }
+        let upstream = Uri::builder()
+            .scheme("http")
+            .authority(upstream.authority().unwrap().clone())
+            .path_and_query("/")
+            .build()
+            .expect("rebuilt from valid parts");
+        let trusted_proxies = self
+            .trusted_proxies
+            .iter()
+            .map(|s| Cidr::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !(1..=32).contains(&self.difficulty) {
+            return err(format!(
+                "difficulty: {} is out of range; use 1 to 32 (16 is a good default, each +1 doubles the work)",
+                self.difficulty
+            ));
+        }
+        if !(self.rate.is_finite() && self.rate > 0.0) {
+            return err("rate must be a positive number of requests per second (example: 10)");
+        }
+        if !(self.burst.is_finite() && self.burst >= 1.0) {
+            return err("burst must be at least 1 (example: 40)");
+        }
+        let block_with_tiny_503 = match self.block_mode.trim() {
+            "tiny503" => true,
+            "drop" => false,
+            other => {
+                return err(format!(
+                    "block_mode: '{other}' is unknown; use tiny503 (recommended) or drop"
+                ))
+            }
+        };
+        if self.pass_ttl_s == 0 {
+            return err("pass_ttl_s must be at least 1 second (86400 = one day)");
+        }
+        if self.max_header_bytes < 1024 {
+            return err("max_header_bytes must be at least 1024");
+        }
+        if self.max_verify_body_bytes < 128 {
+            return err("max_verify_body_bytes must be at least 128");
+        }
+        for (name, v) in [
+            ("header_read_timeout_s", self.header_read_timeout_s),
+            ("body_read_timeout_s", self.body_read_timeout_s),
+            ("upstream_timeout_s", self.upstream_timeout_s),
+        ] {
+            if v == 0 {
+                return err(format!("{name} must be at least 1 second"));
+            }
+        }
+        if self.max_connections == 0 || self.max_tracked == 0 {
+            return err("max_connections and max_tracked must be at least 1");
+        }
+        Ok(Settings {
+            listen,
+            upstream,
+            trusted_proxies,
+            shield: ShieldConfig {
+                rate_per_s: self.rate,
+                burst: self.burst,
+                difficulty: self.difficulty,
+                pass_ttl_s: self.pass_ttl_s,
+                block_with_tiny_503,
+                max_tracked: self.max_tracked,
+                ..ShieldConfig::default()
+            },
+            secure_cookie: self.secure_cookie,
+            header_read_timeout: Duration::from_secs(self.header_read_timeout_s),
+            max_header_bytes: self.max_header_bytes,
+            max_verify_body_bytes: self.max_verify_body_bytes,
+            body_read_timeout: Duration::from_secs(self.body_read_timeout_s),
+            upstream_timeout: Duration::from_secs(self.upstream_timeout_s),
+            max_connections: self.max_connections,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn cidr_contains() {
+        let c = Cidr::parse("10.0.0.0/8").unwrap();
+        assert!(c.contains(ip("10.1.2.3")));
+        assert!(c.contains(ip("::ffff:10.1.2.3")));
+        assert!(!c.contains(ip("11.0.0.1")));
+        let one = Cidr::parse("192.0.2.7").unwrap();
+        assert!(one.contains(ip("192.0.2.7")) && !one.contains(ip("192.0.2.8")));
+        let v6 = Cidr::parse("fd00::/8").unwrap();
+        assert!(v6.contains(ip("fd12::1")) && !v6.contains(ip("fe80::1")));
+        assert!(Cidr::parse("0.0.0.0/0").unwrap().contains(ip("8.8.8.8")));
+        for bad in ["", "10.0.0.0/33", "foo", "10.0.0.0/x", "::/129"] {
+            assert!(Cidr::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn defaults_need_an_upstream() {
+        let e = FileConfig::default().validate().unwrap_err();
+        assert!(e.0.contains("upstream is missing"), "{e}");
+    }
+
+    #[test]
+    fn yaml_file_parses_and_validates() {
+        let f = FileConfig::from_yaml(
+            "listen: 127.0.0.1:9000\nupstream: http://127.0.0.1:8000\ntrusted_proxies: [10.0.0.0/8]\nrate: 5\nburst: 10\nblock_mode: drop\n",
+        )
+        .unwrap();
+        let s = f.validate().unwrap();
+        assert_eq!(s.listen.port(), 9000);
+        assert_eq!(s.upstream.to_string(), "http://127.0.0.1:8000/");
+        assert!(s.is_trusted_proxy(ip("10.9.9.9")));
+        assert!(!s.shield.block_with_tiny_503);
+    }
+
+    #[test]
+    fn plain_language_errors() {
+        let e = FileConfig::from_yaml("upstreem: http://x\n").unwrap_err();
+        assert!(e.0.contains("upstreem"), "{e}");
+        let cases = [
+            ("upstream: https://example.com", "not supported yet"),
+            ("upstream: ftp://example.com", "must start with http://"),
+            (
+                "upstream: http://127.0.0.1:8000/app",
+                "must not contain a path",
+            ),
+            (
+                "upstream: http://a:1\nlisten: 8080",
+                "not an address with a port",
+            ),
+            ("upstream: http://a:1\ndifficulty: 99", "out of range"),
+            ("upstream: http://a:1\nblock_mode: nuke", "unknown"),
+            ("upstream: http://a:1\ntrusted_proxies: [nope]", "not an IP"),
+        ];
+        for (yaml, want) in cases {
+            let e = FileConfig::from_yaml(yaml)
+                .and_then(|f| f.validate())
+                .unwrap_err();
+            assert!(e.0.contains(want), "{yaml}: {e}");
+        }
+    }
+}

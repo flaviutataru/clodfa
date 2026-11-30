@@ -1,0 +1,24 @@
+# clodfa-proxy example config. Every setting is optional except `upstream`.
+# Check it without starting: clodfa-proxy -c example.yaml --check
+
+listen: 0.0.0.0:8080             # where visitors connect
+upstream: http://127.0.0.1:8000  # your real web server (plain HTTP, usually on localhost)
+
+# Only if Clodfa sits behind a load balancer or TLS terminator: their addresses (IP or CIDR).
+# X-Forwarded-For is ignored from everyone else.
+trusted_proxies: []
+
+difficulty: 16          # proof-of-work bits for browsers (each +1 doubles the work)
+rate: 10                # requests per second per client
+burst: 40               # short bursts above the rate
+pass_ttl_s: 86400       # pass cookie lifetime (one day)
+block_mode: tiny503     # tiny503 (SEO-safe "busy" page) or drop
+secure_cookie: false    # true when TLS is terminated in front of Clodfa
+
+header_read_timeout_s: 10
+max_header_bytes: 16384
+max_verify_body_bytes: 1024
+body_read_timeout_s: 10
+upstream_timeout_s: 30
+max_connections: 10000
+max_tracked: 500000

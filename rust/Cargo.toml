@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["clodfa-shield"]
+members = ["clodfa-proxy","clodfa-shield"]
 
 [workspace.package]
 edition = "2021"
