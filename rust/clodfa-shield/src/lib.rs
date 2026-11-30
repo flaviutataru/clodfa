@@ -7,6 +7,9 @@
 pub mod breaker;
 pub mod challenge;
 pub mod clock;
+pub mod conn;
+pub mod crawler;
+pub mod h2budget;
 pub mod key;
 pub mod persist;
 pub mod ratelimit;
