@@ -27,6 +27,20 @@ impl ClientKey {
         }
     }
 
+    /// The group this client belongs to at a coarser prefix length, as a plain integer
+    /// (the address bits above the prefix, right-aligned).
+    ///
+    /// IPv4: `prefix` in 1..=31 (the key itself is the /32 level). IPv6: `prefix` in 1..=63
+    /// (the key itself is the /64 level). Returns `None` for any other prefix length, so a
+    /// bad configuration can never silently collapse every client into one group.
+    pub fn group(&self, prefix: u8) -> Option<u64> {
+        match *self {
+            ClientKey::V4(v) if (1..=31).contains(&prefix) => Some(u64::from(v >> (32 - prefix))),
+            ClientKey::V6Prefix(p) if (1..=63).contains(&prefix) => Some(p >> (64 - prefix)),
+            _ => None,
+        }
+    }
+
     /// Parse a bare address string. Ports, brackets and spaces are rejected: callers normalise.
     pub fn parse(addr: &str) -> Result<Self, InvalidAddress> {
         addr.parse::<IpAddr>()
@@ -67,6 +81,32 @@ mod tests {
             ClientKey::parse("::ffff:192.0.2.7").unwrap(),
             ClientKey::parse("192.0.2.7").unwrap()
         );
+    }
+
+    #[test]
+    fn groups_at_coarser_prefixes() {
+        let a = ClientKey::parse("2001:db8:1:2::1").unwrap();
+        let b = ClientKey::parse("2001:db8:1:1ff::1").unwrap();
+        let c = ClientKey::parse("2001:db8:2:2::1").unwrap();
+        assert_eq!(a.group(48), b.group(48));
+        assert_ne!(a.group(48), c.group(48));
+        assert_eq!(
+            a.group(56),
+            ClientKey::parse("2001:db8:1:0::9").unwrap().group(56)
+        );
+        assert_ne!(a.group(56), b.group(56));
+        let v = ClientKey::parse("192.0.2.9").unwrap();
+        assert_eq!(
+            v.group(24),
+            ClientKey::parse("192.0.2.200").unwrap().group(24)
+        );
+        assert_ne!(
+            v.group(24),
+            ClientKey::parse("192.0.3.9").unwrap().group(24)
+        );
+        assert_eq!(v.group(0), None);
+        assert_eq!(v.group(32), None);
+        assert_eq!(a.group(64), None);
     }
 
     #[test]

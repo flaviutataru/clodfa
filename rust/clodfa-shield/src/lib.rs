@@ -8,9 +8,14 @@ pub mod breaker;
 pub mod challenge;
 pub mod clock;
 pub mod key;
+pub mod persist;
 pub mod ratelimit;
+pub mod secret;
 pub mod shield;
 pub mod trust;
 
 pub use key::ClientKey;
-pub use shield::{tiny_503, Action, Decision, Request, Shield, ShieldConfig};
+pub use shield::{
+    tiny_503, Action, Decision, HierarchyConfig, LevelLimit, NewClientBudget, Request,
+    RestoreReport, Shield, ShieldConfig, ShieldStats,
+};

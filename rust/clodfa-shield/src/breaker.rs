@@ -35,6 +35,7 @@ impl Default for BreakerConfig {
 pub struct TrustBreaker {
     cfg: BreakerConfig,
     window_start_ms: u64,
+    started: bool,
     count: u64,
     baseline: Option<f64>,
     open_until_ms: Option<u64>,
@@ -46,6 +47,7 @@ impl TrustBreaker {
         Self {
             cfg,
             window_start_ms: 0,
+            started: false,
             count: 0,
             baseline: None,
             open_until_ms: None,
@@ -55,6 +57,13 @@ impl TrustBreaker {
 
     /// Record one trusted request. Returns true if the fast lane is allowed (breaker closed).
     pub fn record_trusted(&mut self, now_ms: u64) -> bool {
+        if !self.started {
+            // The first window starts at the first request: the time before it (the clock
+            // starts at 0 when the process starts) is not a calm window to learn from, or the
+            // baseline would start at 0 and the breaker would trip on normal traffic.
+            self.started = true;
+            self.window_start_ms = now_ms;
+        }
         if now_ms.saturating_sub(self.window_start_ms) >= self.cfg.window_ms {
             self.close_window(now_ms);
         }
@@ -104,6 +113,12 @@ impl TrustBreaker {
     pub fn baseline(&self) -> Option<f64> {
         self.baseline
     }
+
+    /// Restore a baseline learned before a restart (ignored if not a sane number). The breaker
+    /// itself starts closed: the baseline is what lets it trip right away after a restart.
+    pub fn set_baseline(&mut self, baseline: Option<f64>) {
+        self.baseline = baseline.filter(|b| b.is_finite() && *b >= 0.0);
+    }
 }
 
 #[cfg(test)]
@@ -151,5 +166,17 @@ mod tests {
             t += MINUTE;
         }
         assert!(run_window(&mut b, t, 100), "under min_requests: no trip");
+    }
+
+    #[test]
+    fn late_first_request_does_not_teach_a_zero_baseline() {
+        let mut b = TrustBreaker::new(BreakerConfig::default());
+        let mut t = 10 * MINUTE; // the process has been up for a while before the first request
+        for _ in 0..5 {
+            assert!(run_window(&mut b, t, 300), "normal traffic must not trip");
+            t += MINUTE;
+        }
+        assert_eq!(b.trips, 0);
+        assert!(b.baseline().unwrap() > 100.0);
     }
 }
