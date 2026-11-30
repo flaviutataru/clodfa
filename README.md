@@ -106,7 +106,7 @@ elif d.action is Action.TINY:
 | Module | Status | What it does |
 |---|---|---|
 | `core` | ✅ Working | Pipeline declaration, validation (green/red links, presence, no cycles), cost model, exact optimizer |
-| `shield` | 🚧 Core working (Python reference + [Rust skeleton](rust/clodfa-shield)) | Trust earned over 7 days of activity, IPv6 /64 grouping, rate limiting (one strike per burst), browser proof-of-work with a signed pass cookie, non-browser clients never trusted, abuse-report drafts, memory-bounded under floods |
+| `shield` | 🚧 Core working (Python reference + Rust: decision logic, persistent state, IPv6 /48 limits, crawler and connection-defense modules, and a working [HTTP proxy](rust/clodfa-proxy)); [review Dec 2026](docs/reviews/2026-12-shield/VERDICT.md) | Trust earned over 7 days of activity, IPv6 /64 grouping, rate limiting (one strike per burst), browser proof-of-work with a signed pass cookie, non-browser clients never trusted, abuse-report drafts, memory-bounded under floods |
 | `static` | 📐 Designed | Layered cache (static files → in-process → Redis → snapshots → app), request coalescing, grace mode — [design](docs/CACHE.md) |
 | `search` | 📐 Designed | Embedded real-time full-text index fed by your database, files or served pages |
 | `stats` | 📐 Designed | Visitor counts with no personal data and no cookies (k-anonymity) |

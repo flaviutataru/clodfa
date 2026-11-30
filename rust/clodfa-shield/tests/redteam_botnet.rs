@@ -28,8 +28,12 @@ fn holds_unsolved_flood_costs_no_trust_memory_and_keeps_bans() {
     let before = s.trust.len();
     for i in 0..20_000u32 {
         let a = format!("10.{}.{}.{}", 100 + (i >> 16), (i >> 8) & 255, i & 255);
-        assert_eq!(browser(&mut s, &a, "").action, Action::Challenge);
-        assert_eq!(bot(&mut s, &a).action, Action::Scrub);
+        // Since T3, the global new-client budget may shed fresh clients with the tiny 503
+        // instead of a challenge; either way they are not admitted and cost no trust memory.
+        let b = browser(&mut s, &a, "").action;
+        assert!(matches!(b, Action::Challenge | Action::Tiny503), "{b:?}");
+        let n = bot(&mut s, &a).action;
+        assert!(matches!(n, Action::Scrub | Action::Tiny503), "{n:?}");
     }
     assert_eq!(s.trust.len(), before);
     assert_eq!(bot(&mut s, bad).reason, "banned");
