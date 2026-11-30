@@ -54,6 +54,17 @@ impl Default for TrustConfig {
     }
 }
 
+/// One trust record in a portable form (all times relative, see `TrustStore::export`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrustEntry {
+    pub key: ClientKey,
+    pub score: f64,
+    pub idle_ms: u64,
+    pub gained_today: f64,
+    pub ban_remaining_ms: u64,
+    pub bans: u32,
+}
+
 struct Record {
     score: f64,
     last_seen_ms: u64,
@@ -168,6 +179,81 @@ impl TrustStore {
         r.last_seen_ms = now_ms;
     }
 
+    /// Does this client have a record (a past check passed, or abuse)? Does not touch recency
+    /// and never creates a record: used to tell brand-new clients from known ones.
+    pub fn contains(&self, key: ClientKey) -> bool {
+        self.records.contains(&key)
+    }
+
+    /// Records worth keeping across a restart, least recently used first (so that importing
+    /// them in order restores the same recency). Expired bans with a zero score carry nothing
+    /// and are left out. Times are relative to `now_ms`, so they survive a clock restart.
+    pub fn export(&self, now_ms: u64) -> Vec<TrustEntry> {
+        let mut out: Vec<TrustEntry> = self
+            .records
+            .iter()
+            .filter_map(|(k, r)| {
+                let ban_remaining_ms = r.banned_until_ms.saturating_sub(now_ms);
+                if ban_remaining_ms == 0 && r.score <= 0.0 {
+                    return None;
+                }
+                Some(TrustEntry {
+                    key: *k,
+                    score: r.score,
+                    idle_ms: now_ms.saturating_sub(r.last_seen_ms),
+                    gained_today: r.gained_today,
+                    ban_remaining_ms,
+                    bans: r.bans,
+                })
+            })
+            .collect();
+        out.reverse(); // iter() is most recent first
+        out
+    }
+
+    /// Load exported records. `downtime_ms` is how long the shield was off: it counts as idle
+    /// time (trust erodes) and as ban time served. Untrusted input is clamped, never trusted:
+    /// scores to 0..=100, bans to `max_ban_ms`. Entries that are worth nothing after the
+    /// downtime are dropped. The LRU cap still applies.
+    pub fn import(&mut self, entries: &[TrustEntry], now_ms: u64, downtime_ms: u64) {
+        let cfg = self.cfg.clone();
+        for e in entries {
+            let mut r = Record {
+                score: if e.score.is_finite() {
+                    e.score.clamp(0.0, 100.0)
+                } else {
+                    0.0
+                },
+                last_seen_ms: now_ms,
+                day: now_ms / DAY,
+                gained_today: if e.gained_today.is_finite() {
+                    e.gained_today.clamp(0.0, cfg.max_gain_per_day)
+                } else {
+                    cfg.max_gain_per_day
+                },
+                banned_until_ms: 0,
+                bans: e.bans,
+            };
+            // Erode as if the record had been looked at after the idle time + the downtime.
+            let idle = e.idle_ms.saturating_add(downtime_ms);
+            let idle_days = idle / DAY;
+            if idle_days >= 2 {
+                r.score = (r.score - (idle_days - 1) as f64 * cfg.idle_loss_per_day).max(0.0);
+            }
+            let remaining = e
+                .ban_remaining_ms
+                .min(cfg.max_ban_ms)
+                .saturating_sub(downtime_ms);
+            if remaining > 0 {
+                r.banned_until_ms = now_ms.saturating_add(remaining);
+            }
+            if remaining == 0 && r.score <= 0.0 {
+                continue;
+            }
+            self.records.put(e.key, r);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.records.len()
     }
@@ -267,5 +353,91 @@ mod tests {
             t.ban(k(), 0);
         }
         assert_eq!(t.standing(k(), 1), Standing::Banned);
+    }
+
+    #[test]
+    fn export_import_roundtrip_and_skips_worthless() {
+        let mut t = TrustStore::new(TrustConfig::default());
+        let now = 10 * DAY;
+        for _ in 0..3 {
+            t.reward(k(), now);
+        }
+        let banned = ClientKey::parse("192.0.2.2").unwrap();
+        t.ban(banned, now);
+        let expired = ClientKey::parse("192.0.2.3").unwrap();
+        t.ban(expired, now - DAY); // ban long over, score 0
+        let ex = t.export(now);
+        assert_eq!(ex.len(), 2, "expired ban with zero score is not exported");
+
+        let mut t2 = TrustStore::new(TrustConfig::default());
+        t2.import(&ex, 5, 1000); // a fresh clock domain
+        assert_eq!(t2.standing(banned, 6), Standing::Banned);
+        assert_eq!(t2.standing(k(), 6), Standing::Trusted(Level::Low));
+        assert!(!t2.contains(expired));
+    }
+
+    #[test]
+    fn import_counts_downtime_and_clamps() {
+        let mut t = TrustStore::new(TrustConfig::default());
+        let key = ClientKey::V4(1);
+        let evil = ClientKey::V4(2);
+        let entries = vec![
+            TrustEntry {
+                key,
+                score: 90.0,
+                idle_ms: 0,
+                gained_today: 0.0,
+                ban_remaining_ms: 2000,
+                bans: 1,
+            },
+            TrustEntry {
+                key: evil,
+                score: f64::NAN,
+                idle_ms: 0,
+                gained_today: f64::INFINITY,
+                ban_remaining_ms: u64::MAX,
+                bans: 1,
+            },
+        ];
+        t.import(&entries, 0, 5000); // downtime longer than the ban
+        assert_eq!(t.standing(key, 0), Standing::Trusted(Level::High));
+        assert_eq!(t.standing(evil, 0), Standing::Banned);
+    }
+
+    #[test]
+    fn import_erodes_by_downtime() {
+        let mut t = TrustStore::new(TrustConfig::default());
+        let key = ClientKey::V4(1);
+        let e = TrustEntry {
+            key,
+            score: 80.0,
+            idle_ms: 0,
+            gained_today: 0.0,
+            ban_remaining_ms: 0,
+            bans: 0,
+        };
+        t.import(&[e], 0, 30 * DAY);
+        assert_ne!(t.standing(key, 0), Standing::Trusted(Level::High));
+    }
+
+    #[test]
+    fn import_respects_lru_cap() {
+        let mut t = TrustStore::new(TrustConfig {
+            max_records: 5,
+            ..Default::default()
+        });
+        let entries: Vec<TrustEntry> = (0..100u32)
+            .map(|i| TrustEntry {
+                key: ClientKey::V4(i),
+                score: 10.0,
+                idle_ms: 0,
+                gained_today: 0.0,
+                ban_remaining_ms: 0,
+                bans: 0,
+            })
+            .collect();
+        t.import(&entries, 0, 0);
+        assert_eq!(t.len(), 5);
+        assert!(t.contains(ClientKey::V4(99)), "most recent kept");
     }
 }
