@@ -19,4 +19,4 @@ cargo test
 cargo clippy --all-targets
 ```
 
-Next: an HTTP front (hyper or similar) that calls `Shield::decide`, a persistent shared secret and state, hierarchical IPv6 limits, then the eBPF/XDP fast path. See `docs/HANDOFF.md`.
+The HTTP front that calls `Shield::decide` is `../clodfa-proxy`. Next: a persistent shared secret and state, hierarchical IPv6 limits, then the eBPF/XDP fast path. See `docs/HANDOFF.md`.

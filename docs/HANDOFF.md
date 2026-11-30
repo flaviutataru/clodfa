@@ -41,6 +41,7 @@ Priorities, in order: **1. shield**, 2. speed (cache, snapshots), 3. search and 
 | Core pipeline engine (stages with requires/provides/cost/exit rate, validation, exact optimizer, CLI) | ✅ Python, tested | `core/` |
 | Shield, Python reference (trust store, rate limit, PoW challenge + pass cookie, evidence/report drafts, tiny 503, review fixes) | ✅ 49 tests | `shield/`, `tests/` |
 | **Shield, Rust skeleton** (client keys, rate limit, trust **score**, trust **circuit breaker**, challenges, decision pipeline) | ✅ 25 tests, clippy clean, no networking yet | `rust/clodfa-shield/` |
+| **Proxy** (HTTP/1.1 reverse proxy around the Rust shield: challenge page + verify endpoint + pass cookie, tiny 503, drop, trusted `X-Forwarded-For`, connection hygiene, YAML + CLI config) | ✅ 22 tests, clippy clean; no TLS/HTTP/2 yet | `rust/clodfa-proxy/` |
 | Visual pipeline profiler (drag/reorder, heatmap) | 🧪 HTML prototype | `editor/prototype.html` |
 | Layered cache design | 📐 | `docs/CACHE.md` |
 | Proof-of-concept plan (page-learning engine) | 📐 | `docs/POC_PLAN.md` |
@@ -52,7 +53,7 @@ Priorities, in order: **1. shield**, 2. speed (cache, snapshots), 3. search and 
 ### Repo map
 ```
 core/            Python pipeline engine          shield/        Python shield (reference = spec)
-tests/           Python tests (49)               rust/          Cargo workspace (clodfa-shield)
+tests/           Python tests (49)               rust/          Cargo workspace (clodfa-shield, clodfa-proxy)
 examples/        shield_pipeline.yaml            bench/         python bench/bench.py
 editor/          profiler prototype              docs/          design docs (see table above)
 static/ search/ stats/ ads/ autoscale/ admin/ sdk/ dweb/ share/   planned modules (README stubs)
@@ -81,7 +82,8 @@ These are the next concrete tasks inside [`docs/ROADMAP.md`](ROADMAP.md) (milest
 
 
 - [ ] **T0. Proof of concept of the page-learning engine** — follow `docs/POC_PLAN.md` exactly (test site with labelled zones, learner, scorecard vs naive and standard caches, then WordPress). Put it in `poc/`. Report the scorecard and apply the stop/continue rule.
-- [ ] **T1. HTTP front for the Rust shield** (read the concurrency, zero-downtime reload and HTTP/2 sections of `LEARNING_FROM_SERVERS.md` first) — new crate `rust/clodfa-proxy`: accept HTTP/1.1 (hyper or similar), call `Shield::decide`, then: `Direct`/`Scrub` → reverse-proxy to a configured upstream; `Challenge` → serve a small page embedding the solver JS (see `shield/challenge.py` `BROWSER_JS`) that posts the nonce back and sets the pass cookie; `Tiny503` → `tiny_503()`; `Drop` → close. Handle `X-Forwarded-For` only from configured trusted proxies. Integration tests with a dummy upstream.
+- [x] **T1. HTTP front for the Rust shield** (read the concurrency, zero-downtime reload and HTTP/2 sections of `LEARNING_FROM_SERVERS.md` first) — new crate `rust/clodfa-proxy`: accept HTTP/1.1 (hyper or similar), call `Shield::decide`, then: `Direct`/`Scrub` → reverse-proxy to a configured upstream; `Challenge` → serve a small page embedding the solver JS (see `shield/challenge.py` `BROWSER_JS`) that posts the nonce back and sets the pass cookie; `Tiny503` → `tiny_503()`; `Drop` → close. Handle `X-Forwarded-For` only from configured trusted proxies. Integration tests with a dummy upstream.
+  *Done (Dec 2026):* tokio + hyper 1.x; shield behind one `Mutex` (decide never awaits; shard after T2); only GET/HEAD page loads are challenged; challenge page = 503 + strict CSP with a pure-JS SHA-256 solver (checked against Rust in Node); `TODO(T2)` hooks for `save_state`/`load_state` in `Server::run`. Not yet: TLS, HTTP/2, WebSocket, per-IP connection caps, listener hand-over reload. See `rust/clodfa-proxy/README.md`.
 - [x] **T2. Persistent shared secret and state** — load the HMAC secret from a file (generate on first run, 0600); persist bans and trust scores across restarts (simple file or embedded store); same secret across workers. *Done: `secret.rs` (0600, refuses group/world-readable, race-free creation), `persist.rs` (versioned text file + checksum, atomic write, corrupt file = fresh start), `Shield::save_state/load_state`. Also fixed a breaker bug (first empty window taught a zero baseline).*
 - [x] **T3. Hierarchical IPv6 limits** — counters at /64, /56, /48 (and later ASN), plus a global budget for brand-new clients under load (review §21.2 item 2). *Done: `HierarchyConfig` (configurable v6/v4 levels, IPv4 /24 off by default), new-client budget answering tiny 503 when empty. ASN level still to do.*
 - [ ] **T4. Verified crawlers** — reverse-DNS + forward-confirm (and published ranges) for Googlebot, Bingbot etc.; never challenge or block verified crawlers by mistake, never give them trust automatically either.
