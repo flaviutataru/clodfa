@@ -99,3 +99,125 @@ all eight. I recommend deciding on all eight, because the original six do not ex
 decision; the owner may prefer the original six, in which case the result is a tie and Shed
 stays. This amendment was written knowing Shed's numbers on the original six and nothing about
 Tiered.
+
+---
+
+# Round S amendment, 1 December 2026 (written before seeing any S1-S7 code or result)
+
+Round 3 result under the rule above: Shed 91.72, Tiered (reserve 50/s) 91.65, tie, Shed stayed.
+What I know while writing this: those numbers, and that an unbudgeted control scored higher.
+What I do not know: anything about the S1-S7 implementations. The rule above stays as the
+record of round 3; this section governs the next decision.
+
+## S.1 Candidates for the default
+
+| Candidate | Definition |
+|---|---|
+| **Shed** | incumbent, shipped defaults |
+| **Tiered-sized** | Tiered with the reserve sized from the link: the shipped `challenge_bandwidth_mbit` knob set to the link size, nothing else tuned |
+| **Auto** | the shipped under-attack switch in `auto`, nothing else tuned |
+
+Each candidate is run for a 100 Mbit link (the reference: a small self-hosted site) and
+reported also for 1 Gbit. The default is decided on the 100 Mbit numbers.
+
+Reserve sweep (informational, shows the curve; not candidates): Tiered with reserve 50, 2,000,
+20,000 per second and unbounded, on the three `polite*` scenarios only (the others never empty
+the budget, as round 3 showed).
+
+## S.2 New measurements
+
+**Bytes out.** Every shield-generated response is charged its full HTTP size (status line,
+headers, body, uncompressed): tiny 503 = the length of `tiny_503()`; challenge = page bytes;
+solver script = script bytes, charged once per client that runs JavaScript when the script is
+cacheable (real JS visitors and solving bots; dumb bots never fetch it), and zero when it is
+inlined in the page. Two size sets are reported:
+- *before*: page 3,400 B, script inlined (today's page).
+- *after*: placeholder page 1,000 B + script 2,400 B cacheable. **Replacement procedure:** after
+  the merge, both numbers are replaced by the byte length of the real responses of the merged
+  proxy (headers included), read from a proxy test or measured by rendering them; the commit
+  that replaces them changes those two constants and nothing else.
+Responses forwarded from the origin are not counted (not the shield's bytes).
+Reported per scenario: mean and peak-second shield bytes during the flood, as a share of the
+link. A drop (`block_mode: drop`) would be zero bytes; all candidates use the default tiny 503.
+
+**No-JS visitors.** A separate stream of real newcomers who cannot run JavaScript (one every 10
+seconds, about 2% of newcomers). They reload on the same patience schedule; a challenge is a
+failure for them. They count as served when one of their requests reaches the origin.
+For all newcomers, "admitted" now means "a request reached the origin" (so a mode that does not
+challenge in calm times is measured fairly); for the old modes this is the same event as before.
+
+**Bigger flood.** New scenario `polite-adaptive-x10`: 30,000 bots, 8 req/s each, all claiming
+to be a browser, 2 minutes. Weight 20. The other eight scenarios and weights are unchanged.
+
+## S.3 Scoring (replaces the metric weights for this decision)
+
+| Key | Metric | Mapping | Weight |
+|---|---|---|---|
+| N | JS newcomers admitted (arrived during the flood) | percentage | 40 |
+| T | median time to get in | as before | 5 |
+| J | no-JS newcomers served, whole run | percentage | 5 |
+| R | returning visitors' requests served | percentage | 15 |
+| A | API and crawler-like requests served | percentage | 10 |
+| O | bot requests kept from the origin | percentage | 20 |
+| B | mean shield bytes out during the flood, *after* sizes, 100 Mbit link | 100 at 5% of the link or less, linear to 0 at 50% | 5 |
+
+(C, challenges per second, is replaced by B: bytes are the real cost.)
+
+## S.4 How the default is chosen
+
+Hard constraints, each checked in every scenario on the 100 Mbit link with *after* sizes. A
+candidate that breaks one is out:
+- **H1 bandwidth:** mean shield bytes during the flood at most 50% of the link, peak second at
+  most 80%.
+- **H2 origin:** bot requests per second reaching the origin at most 10% and 50 req/s above
+  Shed's.
+- **H3 calm:** calm score within 1 point of the best candidate's calm score.
+
+Among the candidates left: a challenger must beat Shed by **at least 3 points** overall, else
+Shed stays. If both challengers do, the higher one wins; if they are within 1 point of each
+other, Tiered-sized wins (no attack detector to fool). If the winner on 100 Mbit breaks H1 or
+H2 on 1 Gbit, that is reported as a blocker, not silently accepted.
+
+## S.5 Regression gates (not scored; they gate any release, whatever the default)
+
+All in `rust/clodfa-shield/tests/redteam_round3.rs`, to be un-ignored by the fix, thresholds
+fixed here:
+1. **Pass minting:** one address holding 8 or 50 fresh passes gets at most 2x the requests of
+   one ordinary client over 10 minutes.
+2. **Pass flood:** after one hour at 1000 req/s with one valid pass, that same pass no longer
+   reaches the origin (revoked or source banned), tested after a 30 s pause.
+3. **Three passes:** an address that showed 3 passes and then floods without a pass is banned.
+4. **Breaker ramp:** a 1.3x-per-window ramp leaves the baseline at most 5x calm after 30 days
+   and after 60 days.
+Also re-run, reported, not gates: real users of one /48 (target: under 5% blocked for 300
+users), paced solving-flood eviction.
+
+## S.6 Limits known in advance
+
+- Bandwidth is modelled from response sizes; TCP/TLS overhead and inbound traffic are ignored.
+- The placeholder sizes are guesses until replaced; B and H1 computed on them are provisional.
+- `Auto` may depend on signals this harness does not produce (connection counts, CPU). If it
+  cannot be driven from `decide()` alone, I will say so rather than approximate it.
+- Wall-clock speed remains informational.
+
+## S.7 Corrections after the first validation run (1 December 2026, still before any S1-S7 code)
+
+I ran the extended harness once on the pre-S code (Shed, Tiered at 50, and Tiered with my own
+stand-in formula for the sized reserve). That run showed three defects in the harness and the
+rule. They are fixed here, before the implementations are merged or seen; the numbers of that
+first run are discarded.
+
+1. **Same-millisecond ordering bias (harness bug).** Real visitors were always processed first
+   within their millisecond, so they won every token of any budget refilling at 1000/s or
+   more. Requests in the same millisecond are now served in a seeded random order. This
+   slightly changes every scenario's numbers compared with round 3.
+2. **`polite-adaptive-x10` was too short.** 120 s of flood against 110 s of visitor patience:
+   nearly everyone got in after the flood ended. It now lasts 300 s.
+3. **H1 was impossible.** In the x10 scenario the tiny 503 alone is about 3.4 times a 100 Mbit
+   link, so Shed itself "broke" H1 and nothing could pass. H1 now reads: a challenger is out
+   if, in any scenario, its mean shield bytes exceed **both** 50% of the link **and** Shed's
+   mean in that scenario plus 10 points of link share (same for the peak second with 80%).
+   Shed is the floor and is exempt; where Shed alone exceeds the link, the report says so
+   ("this flood needs `block_mode: drop` or filtering upstream"), because no answer fits.
+
+Nothing else changes: candidates, weights, H2, H3, the 3-point margin and the gates stay.
