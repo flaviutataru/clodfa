@@ -26,7 +26,7 @@ tests/      unittest suite (49 tests)
 docs/       PROJECT.md (design, French), DECENTRALIZED.md (dweb research), MUTUAL_AID.md (share)
 bench/      reference benchmark (python bench/bench.py)
 rust/       Cargo workspace; clodfa-shield = Rust port of the shield decision logic (25 tests);
-            clodfa-proxy = HTTP/1.1 reverse proxy calling the shield (30 tests)
+            clodfa-proxy = HTTP/1.1 reverse proxy calling the shield (37 tests)
 static/ search/ stats/ ads/ autoscale/ admin/ editor/ sdk/ dweb/ share/   planned modules (README stubs)
             docs/CACHE.md = full layered-cache design
 ```

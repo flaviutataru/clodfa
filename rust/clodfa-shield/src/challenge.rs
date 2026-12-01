@@ -179,6 +179,38 @@ impl Challenger {
     }
 }
 
+/// A cheap, cloneable handle that mints challenge tokens with the same secret, difficulty and
+/// lifetime as the [`Challenger`] it came from, without touching its replay table. Lets the
+/// caller issue tokens outside the shield's lock (see `Shield::decide_deferred`).
+#[derive(Clone)]
+pub struct Minter {
+    secret: [u8; 32],
+    difficulty: u32,
+    ttl_s: u64,
+}
+
+impl Minter {
+    /// Same format and signature as [`Challenger::issue`]. `now_s` is Unix time.
+    pub fn issue(&self, key: ClientKey, now_s: u64) -> String {
+        let expires = now_s + self.ttl_s;
+        let rand = Challenger::rand_hex();
+        let mut m = <HmacSha256 as KeyInit>::new_from_slice(&self.secret).expect("any key length");
+        m.update(format!("{key}|{expires}|{}|{rand}", self.difficulty).as_bytes());
+        let sig = hex(&m.finalize().into_bytes())[..32].to_string();
+        format!("{expires}.{}.{rand}.{sig}", self.difficulty)
+    }
+}
+
+impl Challenger {
+    pub fn minter(&self) -> Minter {
+        Minter {
+            secret: self.secret,
+            difficulty: self.difficulty,
+            ttl_s: self.ttl_s,
+        }
+    }
+}
+
 /// Reference solver (what the browser JS does). Used in tests.
 pub fn solve(token: &str) -> Option<String> {
     let diff: u32 = token.split('.').nth(1)?.parse().ok()?;
@@ -232,6 +264,22 @@ mod tests {
         let v = format!("0{t}");
         let n = solve(&v).unwrap();
         assert!(!c.verify(k("192.0.2.1"), &v, &n, 1), "zero-padded variant");
+    }
+
+    #[test]
+    fn minter_tokens_verify_like_issued_ones() {
+        let mut c = Challenger::new(None, 8, 120, 100);
+        let m = c.minter();
+        let t = m.issue(k("192.0.2.1"), 0);
+        let n = solve(&t).unwrap();
+        assert!(!c.verify(k("192.0.2.2"), &t, &n, 1), "bound to the client");
+        assert!(c.verify(k("192.0.2.1"), &t, &n, 1));
+        assert!(!c.verify(k("192.0.2.1"), &t, &n, 1), "replay still refused");
+        let other = Challenger::new(None, 8, 120, 100)
+            .minter()
+            .issue(k("192.0.2.1"), 0);
+        let n = solve(&other).unwrap();
+        assert!(!c.verify(k("192.0.2.1"), &other, &n, 1), "other secret");
     }
 
     #[test]

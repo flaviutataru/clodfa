@@ -331,6 +331,8 @@ pub struct Shield<C: Clock> {
     new_budget: Option<TokenBucket>,
     crawler_limiter: RateLimiter,
     reserved_budget: TokenBucket,
+    /// Set only inside `decide_deferred`: leave challenge tokens to the caller.
+    defer_mint: bool,
     /// One small bucket per valid pass.
     pass_limiter: RateLimiter<u64>,
     /// Pass traffic of one address, bigger than the pass-less limit.
@@ -427,6 +429,7 @@ impl<C: Clock> Shield<C> {
             pass_addr_limiter,
             passes_seen: LruCache::new(cap),
 
+            defer_mint: false,
             stats: ShieldStats::default(),
             trust: TrustStore::new(TrustConfig {
                 max_records: cfg.max_tracked,
@@ -449,6 +452,50 @@ impl<C: Clock> Shield<C> {
     /// The shield's clock (tests move a FakeClock through this).
     pub fn clock(&self) -> &C {
         &self.clock
+    }
+
+    /// Like [`Self::decide`], but a `Challenge` decision comes back with `challenge_token:
+    /// None`: the caller mints it with [`Self::minter`] (bound to the same client key and
+    /// wall-clock second), typically after releasing the lock around the shield. Every other
+    /// decision is identical to `decide`.
+    pub fn decide_deferred(&mut self, req: &Request) -> Decision {
+        self.defer_mint = true;
+        let d = self.decide(req);
+        self.defer_mint = false;
+        d
+    }
+
+    /// A cloneable token minter sharing this shield's secret, difficulty and token lifetime.
+    pub fn minter(&self) -> crate::challenge::Minter {
+        self.challenger.minter()
+    }
+
+    /// Wall-clock seconds as the shield sees them (what to pass to `Minter::issue`).
+    pub fn unix_now_s(&self) -> u64 {
+        self.clock.unix_ms() / 1000
+    }
+
+    pub fn flood_mode(&self) -> FloodMode {
+        self.cfg.flood_mode
+    }
+
+    /// Change the flood mode at run time (an operator or an "under attack" switch).
+    pub fn set_flood_mode(&mut self, mode: FloodMode) {
+        self.cfg.flood_mode = mode;
+    }
+
+    /// Resize the reserved challenge budget at run time; the bucket starts full.
+    pub fn set_reserved_challenge(&mut self, b: NewClientBudget) -> Result<(), String> {
+        if !(b.rate_per_s.is_finite()
+            && b.rate_per_s > 0.0
+            && b.burst.is_finite()
+            && b.burst >= 1.0)
+        {
+            return Err("reserved_challenge: rate must be > 0 and burst >= 1".into());
+        }
+        self.reserved_budget = TokenBucket::new(b.rate_per_s, b.burst);
+        self.cfg.reserved_challenge = b;
+        Ok(())
     }
 
     fn block(&self, reason: &'static str) -> Decision {
@@ -594,7 +641,9 @@ impl<C: Clock> Shield<C> {
                 return self.block("too many new clients");
             }
             let mut d = Decision::new(Action::Challenge, "first contact");
-            d.challenge_token = Some(self.challenger.issue(key, now_s));
+            if !self.defer_mint {
+                d.challenge_token = Some(self.challenger.issue(key, now_s));
+            }
             return d;
         }
 

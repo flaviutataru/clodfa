@@ -14,21 +14,25 @@
 //! than the connection it is answering (DNS queries for crawler checks go to the configured
 //! resolvers, never to the client), and it never caches.
 
+pub mod attack;
 pub mod client;
 pub mod config;
 pub mod dns;
 pub mod io;
+pub mod metrics;
 pub mod page;
 
 use bytes::Bytes;
+use clodfa_shield::challenge::Minter;
 use clodfa_shield::clock::MonotonicClock;
 use clodfa_shield::conn::{Admit, ConnLimits, ConnectionGuard};
 use clodfa_shield::crawler::{
     CrawlerConfig, CrawlerProfile, CrawlerVerifier, PendingBudget, RangeList,
 };
+use clodfa_shield::ratelimit::TokenBucket;
 use clodfa_shield::{persist, secret, Action, CrawlerStatus, Decision, Request as ShieldRequest};
-use clodfa_shield::{RestoreReport, Shield};
-use config::{canonical, Settings};
+use clodfa_shield::{ClientKey, FloodMode, RestoreReport, Shield};
+use config::{canonical, Settings, UnderAttack};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
@@ -39,9 +43,11 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
 use io::{now_ms, BudgetedIo, Phase, PhaseReset, TimedBody};
+use metrics::{CountingBody, Kind, Metrics};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -98,10 +104,57 @@ struct Crawlers {
 pub struct Proxy {
     cfg: Settings,
     shield: Mutex<Shield<MonotonicClock>>,
+    /// Mints challenge tokens outside the shield lock (same secret and difficulty).
+    minter: Minter,
     upstream: Client<HttpConnector, TimedBody>,
     crawlers: Crawlers,
     guard: Mutex<ConnectionGuard>,
     state_file: Option<PathBuf>,
+    pub metrics: Arc<Metrics>,
+    /// Bounds the bytes spent serving the solver script to clients that do not cache it.
+    solver_budget: Mutex<TokenBucket>,
+    /// "Under attack" posture currently applied.
+    under_attack: AtomicBool,
+}
+
+/// Challenge token as long as any real one (10-digit expiry, 2-digit difficulty, 16 + 32 hex),
+/// for sizing.
+const SIZING_TOKEN: &str = "1800000000.16.0011223344556677.00112233445566778899aabbccddeeff";
+
+/// Bytes on the wire for one challenge response (status line, headers and the page), as used
+/// to size `reserved_challenge` from `challenge_bandwidth_mbit`.
+pub fn challenge_wire_bytes() -> usize {
+    let r = challenge_response(SIZING_TOKEN);
+    let body = page::challenge_page(SIZING_TOKEN).len() as u64;
+    // + `Connection: close\r\n`, which hyper adds itself when the client asked for it.
+    (metrics::head_bytes(&r) + body) as usize + 19
+}
+
+fn challenge_response(token: &str) -> Response<Body> {
+    // 503 + Retry-After: a search engine reads "busy, come back", never indexes the page.
+    let mut r = small(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "text/html; charset=utf-8",
+        page::challenge_page(token),
+    );
+    let h = r.headers_mut();
+    h.insert("retry-after", HeaderValue::from_static("5"));
+    h.insert(
+        "content-security-policy",
+        HeaderValue::from_static(page::csp()),
+    );
+    h.insert("x-robots-tag", HeaderValue::from_static("noindex"));
+    h.insert(
+        "x-content-type-options",
+        HeaderValue::from_static("nosniff"),
+    );
+    r
+}
+
+/// Remember what kind of answer a response is (for the bytes-out metrics).
+fn tag(mut r: Response<Body>, kind: Kind) -> Response<Body> {
+    r.extensions_mut().insert(kind);
+    r
 }
 
 fn full(body: impl Into<Bytes>) -> Body {
@@ -196,6 +249,14 @@ impl Proxy {
             Some(RestoreReport::NoFile) | None => {}
         }
 
+        let minter = shield.minter();
+        let under_attack = cfg.under_attack == UnderAttack::On;
+        if under_attack {
+            apply_posture(&mut shield, &cfg, true);
+            eprintln!("clodfa-proxy: under attack mode ON (configured): every new browser gets a challenge; visitors without JavaScript are not served");
+        }
+        let solver_rate = cfg.shield.reserved_challenge.rate_per_s.max(50.0) * 2.0;
+
         let mut verifier =
             CrawlerVerifier::new(CrawlerConfig::default(), CrawlerProfile::defaults());
         for (idx, set) in &cfg.crawler_ranges {
@@ -228,6 +289,10 @@ impl Proxy {
             .build(connector);
         Ok(Self {
             shield: Mutex::new(shield),
+            minter,
+            metrics: Arc::new(Metrics::default()),
+            solver_budget: Mutex::new(TokenBucket::new(solver_rate, solver_rate.max(200.0))),
+            under_attack: AtomicBool::new(under_attack),
             crawlers: Crawlers {
                 verifier: Arc::new(Mutex::new(verifier)),
                 pending: Mutex::new(PendingBudget::new(PENDING_CLAIM_RATE, PENDING_CLAIM_BURST)),
@@ -281,8 +346,103 @@ impl Proxy {
         }
     }
 
+    /// Decide with the lock held only for the decision itself: a challenge token is minted
+    /// after the lock is released (HMAC + randomness were about 70% of the challenge path).
     fn decide(&self, req: &ShieldRequest) -> Decision {
-        lock(&self.shield).decide(req)
+        self.metrics.decisions.fetch_add(1, Ordering::Relaxed);
+        let mut d = lock(&self.shield).decide_deferred(req);
+        if d.action == Action::Challenge && d.challenge_token.is_none() {
+            if let Ok(key) = ClientKey::parse(req.addr) {
+                d.challenge_token = Some(self.minter.issue(key, wall_ms() / 1000));
+            }
+        }
+        d
+    }
+
+    /// Is the "under attack" posture applied right now?
+    pub fn under_attack(&self) -> bool {
+        self.under_attack.load(Ordering::Relaxed)
+    }
+
+    /// Switch the "under attack" posture (logged). No-op if already in that state.
+    pub fn set_under_attack(&self, on: bool, why: &str) {
+        if self.under_attack.swap(on, Ordering::Relaxed) == on {
+            return;
+        }
+        apply_posture(&mut lock(&self.shield), &self.cfg, on);
+        if on {
+            eprintln!("clodfa-proxy: under attack mode ON ({why}): every new browser gets a challenge within the bandwidth reserve; visitors without JavaScript are not served");
+        } else {
+            eprintln!(
+                "clodfa-proxy: under attack mode OFF ({why}): back to flood_mode as configured"
+            );
+        }
+    }
+
+    /// Plain-text stats for the operator (aggregates only).
+    pub fn stats_text(&self) -> String {
+        let st = lock(&self.shield).stats.clone();
+        let mut out = String::new();
+        for (k, n, b) in self.metrics.snapshot() {
+            out.push_str(&format!(
+                "responses_{} {n}\nbytes_out_{} {b}\n",
+                k.name(),
+                k.name()
+            ));
+        }
+        out.push_str(&format!(
+            "dropped {}\ndecisions {}\nunder_attack {}\nchallenge_wire_bytes {}\nsolver_bytes {}\n",
+            self.metrics.dropped.load(Ordering::Relaxed),
+            self.metrics.decisions.load(Ordering::Relaxed),
+            u8::from(self.under_attack()),
+            challenge_wire_bytes(),
+            page::solver_js().len(),
+        ));
+        out.push_str(&format!("shield {st:?}\n"));
+        out
+    }
+
+    /// `/__clodfa/solver.<hash>.js` (immutable) or `/__clodfa/solver.js` (ETag). Served before
+    /// the shield (the page that needs it was already decided), within a global budget.
+    fn solver(&self, req: &Request<Incoming>, hashed: bool) -> Response<Body> {
+        if !lock(&self.solver_budget).allow(now_ms()) {
+            return tag(tiny_503_response(), Kind::Tiny503);
+        }
+        let etag = page::solver_etag();
+        let not_modified = req
+            .headers()
+            .get(hyper::header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.split(',').any(|t| t.trim() == etag));
+        let mut r = if not_modified {
+            let mut r = Response::new(full(Bytes::new()));
+            *r.status_mut() = StatusCode::NOT_MODIFIED;
+            r
+        } else {
+            let mut r = Response::new(full(Bytes::from_static(page::solver_js().as_bytes())));
+            let h = r.headers_mut();
+            h.insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/javascript; charset=utf-8"),
+            );
+            h.insert(CONTENT_LENGTH, HeaderValue::from(page::solver_js().len()));
+            r
+        };
+        let h = r.headers_mut();
+        h.insert(
+            CACHE_CONTROL,
+            HeaderValue::from_static(if hashed {
+                "public, max-age=31536000, immutable"
+            } else {
+                "public, max-age=86400"
+            }),
+        );
+        h.insert(hyper::header::ETAG, HeaderValue::from_static(etag));
+        h.insert(
+            "x-content-type-options",
+            HeaderValue::from_static("nosniff"),
+        );
+        tag(r, Kind::Solver)
     }
 
     fn pass_cookie_header(&self, token: &str, tls: bool) -> HeaderValue {
@@ -296,25 +456,10 @@ impl Proxy {
     }
 
     fn challenge(&self, d: &Decision) -> Response<Body> {
-        let token = d.challenge_token.as_deref().unwrap_or("");
-        // 503 + Retry-After: a search engine reads "busy, come back", never indexes the page.
-        let mut r = small(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/html; charset=utf-8",
-            page::challenge_page(token),
-        );
-        let h = r.headers_mut();
-        h.insert("retry-after", HeaderValue::from_static("5"));
-        h.insert(
-            "content-security-policy",
-            HeaderValue::from_static(page::csp()),
-        );
-        h.insert("x-robots-tag", HeaderValue::from_static("noindex"));
-        h.insert(
-            "x-content-type-options",
-            HeaderValue::from_static("nosniff"),
-        );
-        r
+        tag(
+            challenge_response(d.challenge_token.as_deref().unwrap_or("")),
+            Kind::Challenge,
+        )
     }
 
     fn body_policy(&self) -> clodfa_shield::conn::ReadPolicy {
@@ -337,8 +482,13 @@ impl Proxy {
         let tls = client::is_tls(peer_ip, req.headers(), &self.cfg);
         let pass = client::pass_cookie(req.headers());
 
-        if req.uri().path() == page::VERIFY_PATH {
+        let path = req.uri().path();
+        if path == page::VERIFY_PATH {
             return self.verify(req, &addr, &pass, tls).await;
+        }
+        if path == page::solver_path() || path == page::SOLVER_PLAIN_PATH {
+            let hashed = path == page::solver_path();
+            return Ok(self.solver(&req, hashed));
         }
 
         let ua = req
@@ -348,6 +498,8 @@ impl Proxy {
             .unwrap_or("");
         let crawler = self.crawler_status(ip, ua);
         let browser = client::is_browser(req.method(), req.headers());
+        // HOOK(connection-id): once `Request` has a connection-id field (parallel branch),
+        // pass the per-connection id here so the shield can count passes per connection.
         let d = self.decide(&ShieldRequest {
             addr: &addr,
             is_browser: browser,
@@ -355,11 +507,17 @@ impl Proxy {
             crawler,
             ..Default::default()
         });
+        // HOOK(clear_pass): once `Decision::clear_pass` exists (pass revocation), add
+        // `Set-Cookie: clodfa_pass=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax` to the response
+        // when it is set (the browser then gets a fresh challenge).
         match d.action {
             Action::Direct | Action::Scrub => Ok(self.forward(req, peer_ip, tls, &d).await),
             Action::Challenge => Ok(self.challenge(&d)),
-            Action::Tiny503 => Ok(tiny_503_response()),
-            Action::Drop => Err(DropConnection),
+            Action::Tiny503 => Ok(tag(tiny_503_response(), Kind::Tiny503)),
+            Action::Drop => {
+                self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                Err(DropConnection)
+            }
         }
     }
 
@@ -375,13 +533,13 @@ impl Proxy {
             let mut r = small(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "POST only\n");
             r.headers_mut()
                 .insert("allow", HeaderValue::from_static("POST"));
-            return Ok(r);
+            return Ok(tag(r, Kind::Verify));
         }
         let too_large = || {
             let mut r = small(StatusCode::PAYLOAD_TOO_LARGE, "text/plain", "Too large\n");
             r.headers_mut()
                 .insert("connection", HeaderValue::from_static("close"));
-            r
+            tag(r, Kind::Verify)
         };
         let limit = self.cfg.max_verify_body_bytes;
         let declared = req
@@ -422,15 +580,21 @@ impl Proxy {
                     r.headers_mut()
                         .insert("set-cookie", self.pass_cookie_header(p, tls));
                 }
-                Ok(r)
+                Ok(tag(r, Kind::Verify))
             }
-            Action::Challenge => Ok(small(
-                StatusCode::FORBIDDEN,
-                "text/plain",
-                "Verification failed, please reload the page.\n",
+            Action::Challenge => Ok(tag(
+                small(
+                    StatusCode::FORBIDDEN,
+                    "text/plain",
+                    "Verification failed, please reload the page.\n",
+                ),
+                Kind::Verify,
             )),
-            Action::Tiny503 => Ok(tiny_503_response()),
-            Action::Drop => Err(DropConnection),
+            Action::Tiny503 => Ok(tag(tiny_503_response(), Kind::Tiny503)),
+            Action::Drop => {
+                self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
+                Err(DropConnection)
+            }
         }
     }
 
@@ -453,7 +617,10 @@ impl Proxy {
             uri = uri.authority(a.clone());
         }
         let Ok(uri) = uri.path_and_query(path).build() else {
-            return small(StatusCode::BAD_REQUEST, "text/plain", "Bad request\n");
+            return tag(
+                small(StatusCode::BAD_REQUEST, "text/plain", "Bad request\n"),
+                Kind::Error,
+            );
         };
         parts.uri = uri;
         parts.version = hyper::Version::HTTP_11;
@@ -472,19 +639,103 @@ impl Proxy {
             Ok(Ok(resp)) => {
                 let (mut parts, body) = resp.into_parts();
                 client::strip_hop_by_hop(&mut parts.headers);
-                Response::from_parts(parts, body.boxed())
+                tag(Response::from_parts(parts, body.boxed()), Kind::Proxied)
             }
-            Ok(Err(_)) => small(
-                StatusCode::BAD_GATEWAY,
-                "text/plain",
-                "The site's server is not answering right now. Please try again shortly.\n",
+            Ok(Err(_)) => tag(
+                small(
+                    StatusCode::BAD_GATEWAY,
+                    "text/plain",
+                    "The site's server is not answering right now. Please try again shortly.\n",
+                ),
+                Kind::Error,
             ),
-            Err(_) => small(
-                StatusCode::GATEWAY_TIMEOUT,
-                "text/plain",
-                "The site's server took too long to answer. Please try again shortly.\n",
+            Err(_) => tag(
+                small(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "text/plain",
+                    "The site's server took too long to answer. Please try again shortly.\n",
+                ),
+                Kind::Error,
             ),
         }
+    }
+}
+
+/// Normal posture: `flood_mode` and reserve as configured. Under attack: Tiered, with the
+/// bandwidth-sized reserve (every new browser gets a challenge while the bandwidth allows).
+fn apply_posture(shield: &mut Shield<MonotonicClock>, cfg: &Settings, under_attack: bool) {
+    if under_attack {
+        shield.set_flood_mode(FloodMode::Tiered);
+        if let Some(r) = cfg.bandwidth_reserve.clone() {
+            let _ = shield.set_reserved_challenge(r);
+        }
+    } else {
+        shield.set_flood_mode(cfg.shield.flood_mode);
+        let _ = shield.set_reserved_challenge(cfg.shield.reserved_challenge.clone());
+    }
+}
+
+/// How often the automatic switch looks at the counters.
+const AUTO_WINDOW: Duration = Duration::from_secs(10);
+
+/// Requests that met an empty new-client budget so far (enforced, log-only, or let through on
+/// the reserved challenge budget).
+fn budget_pressure(st: &clodfa_shield::ShieldStats) -> u64 {
+    st.new_client_shed + st.new_client_would_shed + st.reserved_challenge_issued
+}
+
+async fn auto_switch(proxy: Arc<Proxy>, mut sw: attack::AutoSwitch) {
+    let start = tokio::time::Instant::now();
+    let mut tick = tokio::time::interval(AUTO_WINDOW);
+    tick.tick().await;
+    let mut last = (
+        budget_pressure(&lock(&proxy.shield).stats),
+        proxy.metrics.decisions.load(Ordering::Relaxed),
+    );
+    loop {
+        tick.tick().await;
+        let now = (
+            budget_pressure(&lock(&proxy.shield).stats),
+            proxy.metrics.decisions.load(Ordering::Relaxed),
+        );
+        let (p, n) = (now.0 - last.0, now.1 - last.1);
+        last = now;
+        if let Some(on) = sw.observe(p, n, start.elapsed().as_secs()) {
+            let pct = if n == 0 {
+                0.0
+            } else {
+                100.0 * p as f64 / n as f64
+            };
+            proxy.set_under_attack(
+                on,
+                &format!("auto: {pct:.0}% of the last {n} requests met an empty new-client budget"),
+            );
+        }
+    }
+}
+
+async fn serve_stats(listener: TcpListener, proxy: Arc<Proxy>) {
+    loop {
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let p = proxy.clone();
+        tokio::spawn(async move {
+            let svc = hyper::service::service_fn(move |_req: Request<Incoming>| {
+                let text = p.stats_text();
+                async move {
+                    let mut r = Response::new(Full::new(Bytes::from(text)));
+                    r.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("text/plain; charset=utf-8"),
+                    );
+                    Ok::<_, std::convert::Infallible>(r)
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), svc)
+                .await;
+        });
     }
 }
 
@@ -592,6 +843,22 @@ impl Server {
         );
 
         let mut background = Vec::new();
+        if let Some(addr) = cfg.stats_listen {
+            match TcpListener::bind(addr).await {
+                Ok(l) => background.push(tokio::spawn(serve_stats(l, proxy.clone()))),
+                Err(e) => eprintln!("clodfa-proxy: warning: stats page not started on {addr}: {e}"),
+            }
+        }
+        if let UnderAttack::Auto {
+            engage_ratio,
+            engage_s,
+            release_ratio,
+            release_s,
+        } = cfg.under_attack
+        {
+            let sw = attack::AutoSwitch::new(engage_ratio, engage_s, release_ratio, release_s);
+            background.push(tokio::spawn(auto_switch(proxy.clone(), sw)));
+        }
         if let (true, Some(r)) = (cfg.crawler_dns, self.resolver.clone()) {
             background.push(tokio::spawn(dns::worker(
                 proxy.crawlers.verifier.clone(),
@@ -663,7 +930,16 @@ impl Server {
                 async move {
                     phase.serving();
                     let resp = p.handle(req, peer).await?;
-                    Ok::<_, DropConnection>(resp.map(|b| PhaseReset::new(b, phase).boxed()))
+                    let kind = resp
+                        .extensions()
+                        .get::<Kind>()
+                        .copied()
+                        .unwrap_or(Kind::Error);
+                    p.metrics.add_response(kind, metrics::head_bytes(&resp));
+                    let m = p.metrics.clone();
+                    Ok::<_, DropConnection>(
+                        resp.map(|b| PhaseReset::new(CountingBody::new(b, kind, m), phase).boxed()),
+                    )
                 }
             });
             let conn = graceful.watch(http.serve_connection(TokioIo::new(sock), svc));
