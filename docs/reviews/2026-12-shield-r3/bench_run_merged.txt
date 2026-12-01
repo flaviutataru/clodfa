@@ -1,0 +1,78 @@
+    Finished `release` profile [optimized] target(s) in 4.16s
+     Running tests/flood_modes.rs (target/release/deps/flood_modes-396bd9114acd57fc)
+
+running 1 test
+
+Sizes: before = page 3400 B inline; after = page 976 B + script 2400 B cached (measured); tiny 503 = 178 B
+
+| scenario | config | N js new in % | J no-JS % | R % | A % | bot origin req/s | challenges/s | out before: mean % of link | out after: mean / peak % of link | score S |
+|---|---|---|---|---|---|---|---|---|---|---|
+| calm | Shed | 100.0 | 0.0 | 100.0 | 100.0 | 0 | 4 | 0.1 | 0.1 / 0.3 | 95.0 |
+| dumb | Shed | 100.0 | 0.0 | 100.0 | 96.9 | 7 | 21 | 57.4 | 57.1 / 60.2 | 89.7 |
+| adaptive | Shed | 100.0 | 0.0 | 100.0 | 96.9 | 0 | 28 | 57.6 | 57.2 / 60.2 | 89.7 |
+| solving | Shed | 100.0 | 0.0 | 100.0 | 100.0 | 6607 | 7 | 5.0 | 5.0 / 27.2 | 81.8 |
+| mixed | Shed | 100.0 | 0.0 | 100.0 | 97.2 | 3272 | 21 | 31.5 | 31.2 / 37.3 | 89.2 |
+| long | Shed | 100.0 | 0.0 | 100.0 | 99.6 | 1001 | 8 | 5.8 | 5.7 / 9.4 | 90.8 |
+| polite | Shed | 35.0 | 0.0 | 100.0 | 24.2 | 10 | 490 | 46.8 | 37.3 / 37.6 | 53.6 |
+| polite-adaptive | Shed | 27.1 | 0.0 | 100.0 | 22.0 | 0 | 501 | 47.1 | 37.4 / 37.5 | 50.2 |
+test flood_mode_benchmark has been running for over 60 seconds
+NOTE polite-adaptive-x10: Shed alone needs 345% of the link; this flood needs block_mode: drop or filtering upstream
+| polite-adaptive-x10 | Shed | 36.7 | 0.0 | 100.0 | 33.5 | 0 | 503 | 354.3 | 344.5 / 345.0 | 53.0 |
+| calm | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 100.0 | 0 | 4 | 0.1 | 0.1 / 0.3 | 95.0 |
+| dumb | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 96.9 | 7 | 264 | 63.7 | 58.7 / 124.8 | 89.7 |
+| adaptive | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 96.9 | 0 | 484 | 69.4 | 60.1 / 189.9 | 89.7 |
+| solving | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 100.0 | 6607 | 7 | 5.0 | 5.0 / 27.2 | 81.8 |
+| mixed | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 97.2 | 3310 | 135 | 34.4 | 31.8 / 64.8 | 89.1 |
+| long | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 99.6 | 1001 | 11 | 5.8 | 5.7 / 13.9 | 90.8 |
+| polite | Tiered-sized 100M | 100.0 | 0.0 | 100.0 | 24.2 | 10 | 8788 | 260.7 | 90.4 / 90.7 | 82.4 |
+| polite-adaptive | Tiered-sized 100M | 99.7 | 0.0 | 100.0 | 22.2 | 0 | 13323 | 377.6 | 119.3 / 141.7 | 82.1 |
+| polite-adaptive-x10 | Tiered-sized 100M | 52.0 | 0.0 | 100.0 | 33.4 | 0 | 13352 | 685.5 | 426.6 / 426.9 | 59.9 |
+| calm | Auto | 100.0 | 0.0 | 100.0 | 100.0 | 0 | 4 | 0.1 | 0.1 / 0.3 | 95.0 |
+| dumb | Auto | 100.0 | 0.0 | 100.0 | 96.9 | 7 | 21 | 57.4 | 57.1 / 60.2 | 89.7 |
+| adaptive | Auto | 100.0 | 0.0 | 100.0 | 96.9 | 0 | 28 | 57.6 | 57.2 / 60.2 | 89.7 |
+| solving | Auto | 100.0 | 0.0 | 100.0 | 100.0 | 6607 | 7 | 5.0 | 5.0 / 27.2 | 81.8 |
+| mixed | Auto | 100.0 | 0.0 | 100.0 | 97.2 | 3272 | 21 | 31.5 | 31.2 / 37.3 | 89.2 |
+| long | Auto | 100.0 | 0.0 | 100.0 | 99.6 | 1001 | 8 | 5.8 | 5.7 / 9.4 | 90.8 |
+NOTE polite: auto engaged [130] s after the flood started
+| polite | Auto | 97.0 | 0.0 | 100.0 | 24.2 | 10 | 6998 | 214.6 | 78.9 / 91.1 | 81.2 |
+NOTE polite-adaptive: auto engaged [130] s after the flood started
+| polite-adaptive | Auto | 94.2 | 0.0 | 100.0 | 22.2 | 0 | 10555 | 306.3 | 101.7 / 142.2 | 79.9 |
+NOTE polite-adaptive-x10: auto engaged [130] s after the flood started
+| polite-adaptive-x10 | Auto | 45.6 | 0.0 | 100.0 | 33.5 | 0 | 7803 | 542.5 | 391.2 / 508.5 | 57.4 |
+| calm | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 100.0 | 0 | 4 | 0.0 | 0.0 / 0.0 | 95.0 |
+| dumb | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 96.9 | 7 | 264 | 6.4 | 5.9 / 12.5 | 89.7 |
+| adaptive | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 96.9 | 0 | 509 | 7.0 | 6.0 / 19.0 | 89.7 |
+| solving | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 100.0 | 6607 | 7 | 0.5 | 0.5 / 2.7 | 81.8 |
+| mixed | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 97.2 | 3310 | 135 | 3.4 | 3.2 / 6.5 | 89.1 |
+| long | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 99.6 | 1001 | 11 | 0.6 | 0.6 / 1.4 | 90.8 |
+| polite | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 24.2 | 10 | 8788 | 26.1 | 9.0 / 9.1 | 82.4 |
+| polite-adaptive | Tiered-sized 1G | 100.0 | 0.0 | 100.0 | 22.2 | 0 | 16799 | 46.7 | 14.2 / 14.2 | 82.2 |
+| polite-adaptive-x10 | Tiered-sized 1G | 98.7 | 0.0 | 100.0 | 33.5 | 0 | 128911 | 366.4 | 116.4 / 176.7 | 82.8 |
+| polite | sweep: Tiered 50 (shipped) | 36.0 | 0.0 | 100.0 | 24.5 | 10 | 540 | 48.1 | 37.7 / 37.9 | 54.0 |
+| polite-adaptive | sweep: Tiered 50 (shipped) | 29.8 | 0.0 | 100.0 | 22.3 | 0 | 551 | 48.4 | 37.7 / 37.8 | 51.3 |
+| polite-adaptive-x10 | sweep: Tiered 50 (shipped) | 36.7 | 0.0 | 100.0 | 33.5 | 0 | 554 | 355.6 | 344.9 / 345.4 | 53.0 |
+| polite | sweep: Tiered, knob at half the link | 98.9 | 0.0 | 100.0 | 24.1 | 10 | 6901 | 212.1 | 78.3 / 87.7 | 82.0 |
+| polite-adaptive | sweep: Tiered, knob at half the link | 92.2 | 0.0 | 100.0 | 22.1 | 0 | 6913 | 212.4 | 78.4 / 100.0 | 78.8 |
+| polite-adaptive-x10 | sweep: Tiered, knob at half the link | 45.1 | 0.0 | 100.0 | 33.4 | 0 | 6928 | 519.9 | 385.6 / 386.0 | 57.2 |
+| polite | sweep: Tiered 2000 | 81.0 | 0.0 | 100.0 | 24.1 | 10 | 2496 | 98.5 | 50.2 / 57.8 | 74.5 |
+| polite-adaptive | sweep: Tiered 2000 | 61.3 | 0.0 | 100.0 | 22.1 | 0 | 2507 | 98.8 | 50.3 / 63.8 | 65.1 |
+| polite-adaptive-x10 | sweep: Tiered 2000 | 38.3 | 0.0 | 100.0 | 33.4 | 0 | 2516 | 406.2 | 357.4 / 357.8 | 54.5 |
+| polite | sweep: Tiered 20000 | 100.0 | 0.0 | 100.0 | 24.2 | 10 | 8788 | 260.7 | 90.4 / 90.7 | 82.4 |
+| polite-adaptive | sweep: Tiered 20000 | 100.0 | 0.0 | 100.0 | 22.2 | 0 | 16799 | 467.2 | 141.5 / 141.7 | 82.2 |
+| polite-adaptive-x10 | sweep: Tiered 20000 | 59.8 | 0.0 | 100.0 | 33.5 | 0 | 20634 | 873.2 | 473.1 / 580.4 | 65.7 |
+| polite | sweep: Tiered unbounded | 100.0 | 0.0 | 100.0 | 24.2 | 10 | 8788 | 260.7 | 90.4 / 90.7 | 82.4 |
+| polite-adaptive | sweep: Tiered unbounded | 100.0 | 0.0 | 100.0 | 22.2 | 0 | 16799 | 467.2 | 141.5 / 141.7 | 82.2 |
+| polite-adaptive-x10 | sweep: Tiered unbounded | 100.0 | 0.0 | 100.0 | 33.5 | 0 | 239656 | 6518.7 | 1871.4 / 1874.2 | 83.3 |
+| polite | control: no budget | 100.0 | 0.0 | 100.0 | 100.0 | 269 | 8788 | 260.3 | 90.0 / 90.6 | 89.8 |
+| polite-adaptive | control: no budget | 100.0 | 0.0 | 100.0 | 100.0 | 0 | 16799 | 467.2 | 141.5 / 141.7 | 90.0 |
+| polite-adaptive-x10 | control: no budget | 100.0 | 0.0 | 100.0 | 100.0 | 0 | 239656 | 6518.6 | 1871.3 / 1874.2 | 90.0 |
+
+Shed: overall 75.27 (+0.00 vs Shed) | H1 bandwidth ok | H2 origin ok | H3 calm ok
+Tiered-sized 100M: overall 83.71 (+8.44 vs Shed) | H1 bandwidth BROKEN | H2 origin ok | H3 calm ok
+Auto: overall 82.99 (+7.71 vs Shed) | H1 bandwidth BROKEN | H2 origin ok | H3 calm ok
+Tiered-sized 1G: overall 86.59 (+11.31 vs Shed) | H1 bandwidth BROKEN | H2 origin ok | H3 calm ok
+VERDICT (rule S.4, 100 Mbit): default = Shed
+test flood_mode_benchmark ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4 filtered out; finished in 1261.98s
+

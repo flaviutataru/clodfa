@@ -1,0 +1,63 @@
+test holds_pass_is_bound_to_its_address_group ... ok
+test holds_single_source_flood_is_capped_then_banned ... flood 1000 req/s: 120 of 60000 passed, banned after Some(20) s
+test holds_unsolved_flood_costs_no_trust_memory_and_keeps_bans ... ok
+test one_ipv6_48_is_bounded_in_aggregate ... 4096 /64s of one /48, 5 s: 2920 of 204800 passed = 584 req/s (32x one client); configured /48 budget for 5 s: 3600; a full /48 would pass 655360 req/s
+test repeated_bursts_eventually_ban ... pulsed flood for 24 h: 2845700 requests sent, 17017 passed, 2828683 answered with a 503, banned: false
+thread 'repeated_bursts_eventually_ban' (353) panicked at clodfa-shield/tests/redteam_botnet.rs:311:5:
+test skipping_the_puzzle_costs_something ... 60 s at 10 req/s: solved puzzle -> 600 passed; no puzzle, is_browser=false -> 139 passed
+test solving_flood_cannot_evict_trust_or_bans ... 
+thread 'solving_flood_cannot_evict_trust_or_bans' (355) panicked at clodfa-shield/tests/redteam_common/mod.rs:70:5:
+test users_behind_one_shared_address_are_not_banned ...     3 users behind one IPv4, 3600 s: 0 of 5850 requests blocked (0.0%), first ban after None s
+    5 users behind one IPv4, 3600 s: 0 of 9950 requests blocked (0.0%), first ban after None s
+   10 users behind one IPv4, 3600 s: 0 of 20025 requests blocked (0.0%), first ban after None s
+   20 users behind one IPv4, 3600 s: 0 of 40250 requests blocked (0.0%), first ban after None s
+   30 users behind one IPv4, 3600 s: 0 of 60014 requests blocked (0.0%), first ban after None s
+  100 users behind one IPv4, 3600 s: 0 of 200469 requests blocked (0.0%), first ban after None s
+ 1000 users behind one IPv4, 600 s: 284812 of 333123 requests blocked (85.5%), first ban after None s
+test result: FAILED. 6 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.64s
+test measure_decide_cost_per_path ... 
+thread 'measure_decide_cost_per_path' (358) panicked at clodfa-shield/tests/redteam_pow.rs:61:9:
+test puzzle_is_a_real_cost_for_a_botnet ... naive solver: 8.99 M hashes/s, 55331 hashes per puzzle = 6.2 ms
+arming every /64 of a /48 (65536 puzzles): 478 s on ONE core of this machine
+thread 'puzzle_is_a_real_cost_for_a_botnet' (359) panicked at clodfa-shield/tests/redteam_pow.rs:45:5:
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.34s
+test breaker_baseline_is_anchored_over_weeks ... patient ramp for 3 days: baseline 2.0x calm, trips = 0
+patient ramp for 14 days: baseline 2.0x calm, trips = 0
+patient ramp for 30 days: baseline 2.0x calm, trips = 0
+patient ramp for 60 days: baseline 4.0x calm, trips = 0
+test farmed_48_stays_inside_its_group_budget ... 200 of 256 farmed /64s at High; strike for 5 s: 880 of 51200 passed (176 req/s); /48 allowance with the trusted multiplier is 9600
+test flooding_with_a_valid_pass_is_eventually_banned ... 1 address, 1 pass, 1000 req/s for 1 h: 240 reached the origin, 3599760 tiny 503s served, banned: true, same pass works 30 s later: false
+test one_address_cannot_multiply_its_rate_by_minting_passes ... 1 address, 1 passes, 1000 req/s for 10 min: 240 of 600000 reached the origin (0.4 req/s, 0.0x one client), banned: true
+1 address, 3 passes, 1000 req/s for 10 min: 482 of 600000 reached the origin (0.8 req/s, 0.1x one client), banned: true
+1 address, 8 passes, 1000 req/s for 10 min: 486 of 600000 reached the origin (0.8 req/s, 0.1x one client), banned: true
+1 address, 50 passes, 1000 req/s for 10 min: 558 of 600000 reached the origin (0.9 req/s, 0.1x one client), banned: true
+test paced_solving_flood_cannot_evict_trust_or_bans ... paced solving flood, 50 s, 1001 puzzles: loyal visitor -> Scrub (unverified client), banned source -> Scrub (unverified client)
+thread 'paced_solving_flood_cannot_evict_trust_or_bans' (365) panicked at clodfa-shield/tests/redteam_round3.rs:290:5:
+test real_users_of_one_48_are_served ... 100 real users in one /48 (own /64, own pass), 10 min: 0 of 33437 blocked (0.0%)
+300 real users in one /48 (own /64, own pass), 10 min: 0 of 100079 blocked (0.0%)
+1000 real users in one /48 (own /64, own pass), 10 min: 0 of 333123 blocked (0.0%)
+test three_passes_do_not_buy_ban_immunity ... 3 passes shown, then a pass-less 1000 req/s flood for 10 min: 720 reached the origin, banned: true
+test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.55s
+test breaker_ceiling_does_not_ratchet ... patient 1.3x ramp, baseline vs calm (day, factor): [(30, 2.0), (60, 4.0), (90, 8.0), (120, 16.0), (180, 64.0)], trips = 0
+thread 'breaker_ceiling_does_not_ratchet' (369) panicked at clodfa-shield/tests/redteam_round4.rs:205:5:
+test many_real_users_of_one_address_can_all_get_a_pass ... 300 real users behind one address, one every 10 s: 60 got a pass, 240 refused; solves capped: 240
+thread 'many_real_users_of_one_address_can_all_get_a_pass' (370) panicked at clodfa-shield/tests/redteam_round4.rs:51:5:
+test one_user_cannot_lock_the_others_out_with_the_solve_cap ... attacker minted 60 passes in 30 s; real newcomers in the next 50 min: 0 got in, 50 refused
+thread 'one_user_cannot_lock_the_others_out_with_the_solve_cap' (371) panicked at clodfa-shield/tests/redteam_round4.rs:78:5:
+test pass_only_mode_still_lets_newcomers_solve ... 55 min after a 60 s pass-less flood: newcomers 0 in, 11 refused; pass holder: Scrub (valid pass)
+thread 'pass_only_mode_still_lets_newcomers_solve' (372) panicked at clodfa-shield/tests/redteam_round4.rs:124:5:
+test patient_pass_minting_does_not_multiply_the_rate ... 5 days of polite minting (48 puzzles), then 76 req/s for 10 min over 8 passes: 45600 of 45600 reached the origin (76.0 req/s, 7.5x one client); passes revoked: 0
+thread 'patient_pass_minting_does_not_multiply_the_rate' (373) panicked at clodfa-shield/tests/redteam_round4.rs:169:5:
+patient minting multiplied the rate 7.5x
+test result: FAILED. 0 passed; 5 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.03s
+test ban_invalidates_passes_issued_before_it ... first request after the 1 h ban, old cookie: Challenge (first contact)
+test breaker_baseline_cannot_be_ramped_by_trusted_traffic ... breaker alone, aggressive 4.9x: baseline 2.00x calm after 30 days, trips = 0
+breaker alone, careful 2x: baseline 2.00x calm after 30 days, trips = 0
+breaker alone, timid 1.3x: baseline 2.00x calm after 30 days, trips = 0
+end to end: fast lane ramped from 100/min to 300/min (3x) in 120 min; 11273733 requests sent, 11273433 lost the fast lane
+test breaker_recovers_after_cold_start_on_busy_site ... steady 1000 trusted req/min for 24 h: breaker open 0 of 1440 minutes, trips = 0, baseline = Some(1000.0)
+test holds_sudden_strike_by_farmed_keys_trips_breaker ... sudden strike: 200 of 72000 requests got the fast lane
+test open_breaker_puts_everyone_back_to_normal_limits ... breaker open (200 fast-lane requests tripped it): 86 of 2400 requests passed in 60 s; an ordinary client is allowed 640
+test pass_expiry_is_wall_clock_not_uptime ... 24 h pass, 10 days after a restart: first contact | young worker's pass on a 30-day-old worker: valid pass | restart after 1 h: valid pass
+test trust_takes_about_a_week_to_earn ... fast lane (Scrub) after 72.00 h = 3.00 days, 25 requests, 5 puzzles
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.09s
