@@ -4,15 +4,17 @@
 //! breaker's calm-period baseline. What is not: rate-limit buckets, strikes, replay tables
 //! (all short-lived by nature), expired bans and zero-score records (they carry nothing).
 //!
-//! Format (version 2; version 1 files, which lack age and active days, are treated as old and
-//! ignored) is a small line-based text file, hand-written so the crate needs no
+//! Format (version 3; older versions are treated as old and ignored) is a small line-based text file, hand-written so the crate needs no
 //! serde/bincode dependency in the part of the code that faces the internet, and so an admin
 //! can read it:
 //!
 //! ```text
-//! CLODFA-STATE 2
+//! CLODFA-STATE 3
 //! saved <unix ms>
 //! breaker <baseline | ->
+//! weekly <progress ms> <weekly baseline> ...       (breaker ceiling history, may be absent)
+//! r <pass id> <expires unix s>                       (revoked passes, zero or more)
+//! a <4|6>:<group value> <active days>                (addresses with a pass history)
 //! t <4|6>:<group value> <score> <idle ms> <gained today> <ban remaining ms> <bans> <age ms> <active days>
 //! ...
 //! end <number of t lines> <FNV-1a 64 of every byte above, hex>
@@ -39,15 +41,23 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 /// A snapshot bigger than this is not ours (500k records is about 50 MB).
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct StateSnapshot {
     pub saved_wall_ms: u64,
     pub breaker_baseline: Option<f64>,
     pub trust: Vec<TrustEntry>,
+    /// Breaker ceiling history: uptime progress into the current week (ms) and the weekly
+    /// baselines of the last ~30 days.
+    pub breaker_weekly: (u64, Vec<f64>),
+    /// Revoked pass ids with their Unix expiry (seconds). Unexpired ones only.
+    pub revoked_passes: Vec<(u64, u64)>,
+    /// Active days per address that showed valid passes (the shared-address allowance grows
+    /// with these).
+    pub address_days: Vec<(ClientKey, u32)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +123,19 @@ pub fn encode(s: &StateSnapshot) -> String {
         }
         None => out.push_str("breaker -\n"),
     }
+    if s.breaker_weekly.1.iter().all(|b| b.is_finite()) && !s.breaker_weekly.1.is_empty() {
+        let _ = write!(out, "weekly {}", s.breaker_weekly.0);
+        for b in &s.breaker_weekly.1 {
+            let _ = write!(out, " {b}");
+        }
+        out.push('\n');
+    }
+    for (id, exp) in &s.revoked_passes {
+        let _ = writeln!(out, "r {id} {exp}");
+    }
+    for (k, d) in &s.address_days {
+        let _ = writeln!(out, "a {} {d}", key_str(*k));
+    }
     for e in &s.trust {
         let _ = writeln!(
             out,
@@ -173,6 +196,9 @@ pub fn decode(text: &str) -> Result<StateSnapshot, DecodeError> {
     let mut saved = None;
     let mut breaker = None;
     let mut trust = Vec::new();
+    let mut weekly: (u64, Vec<f64>) = (0, Vec::new());
+    let mut revoked = Vec::new();
+    let mut address_days = Vec::new();
     for (i, line) in body.lines().enumerate().skip(1) {
         let n = i + 1;
         let bad = || DecodeError::BadLine(n);
@@ -191,6 +217,38 @@ pub fn decode(text: &str) -> Result<StateSnapshot, DecodeError> {
                             .ok_or_else(bad)?,
                     ),
                 };
+            }
+            Some("weekly") => {
+                let progress = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                let mut v = Vec::new();
+                for x in f {
+                    v.push(
+                        x.parse::<f64>()
+                            .ok()
+                            .filter(|b| b.is_finite() && *b >= 0.0)
+                            .ok_or_else(bad)?,
+                    );
+                }
+                if v.len() > 16 {
+                    return Err(bad());
+                }
+                weekly = (progress, v);
+            }
+            Some("r") => {
+                let id = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                let exp = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                if f.next().is_some() {
+                    return Err(bad());
+                }
+                revoked.push((id, exp));
+            }
+            Some("a") => {
+                let k = f.next().and_then(parse_key).ok_or_else(bad)?;
+                let d = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                if f.next().is_some() {
+                    return Err(bad());
+                }
+                address_days.push((k, d));
             }
             Some("t") => {
                 let key = f.next().and_then(parse_key).ok_or_else(bad)?;
@@ -225,6 +283,9 @@ pub fn decode(text: &str) -> Result<StateSnapshot, DecodeError> {
         saved_wall_ms: saved.ok_or(DecodeError::BadLine(2))?,
         breaker_baseline: breaker,
         trust,
+        breaker_weekly: weekly,
+        revoked_passes: revoked,
+        address_days,
     })
 }
 
@@ -369,6 +430,9 @@ mod tests {
                     active_days: 0,
                 },
             ],
+            breaker_weekly: (123, vec![100.0, 150.5]),
+            revoked_passes: vec![(77, 1_700_000_999)],
+            address_days: vec![(ClientKey::V4(5), 4)],
         }
     }
 

@@ -169,7 +169,7 @@ fn state_file_is_private_and_atomic_no_temp_left() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     assert!(fs::read_to_string(&path)
         .unwrap()
-        .starts_with("CLODFA-STATE 2\n"));
+        .starts_with("CLODFA-STATE 3\n"));
 }
 
 #[test]
@@ -319,6 +319,7 @@ fn persist_module_roundtrips_through_the_file() {
         saved_wall_ms: 7,
         breaker_baseline: None,
         trust: vec![],
+        ..Default::default()
     };
     persist::write_atomic(&p, &snap).unwrap();
     match persist::read(&p) {

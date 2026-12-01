@@ -12,16 +12,43 @@ use clodfa_shield::breaker::{BreakerConfig, TrustBreaker};
 use clodfa_shield::clock::{DAY, MINUTE, SECOND};
 use clodfa_shield::{Action, ShieldConfig};
 
+fn try_get_pass(
+    s: &mut clodfa_shield::Shield<clodfa_shield::clock::FakeClock>,
+    addr: &str,
+) -> Option<String> {
+    let d = browser(s, addr, "");
+    if d.action != Action::Challenge {
+        return None;
+    }
+    let tok = d.challenge_token?;
+    let nonce = clodfa_shield::challenge::solve(&tok)?;
+    s.decide(&clodfa_shield::Request {
+        addr,
+        is_browser: true,
+        challenge_token: &tok,
+        nonce: &nonce,
+        ..Default::default()
+    })
+    .pass_token
+}
+
 /// One address mints `n` passes (one puzzle each, about 6 ms of CPU), then floods with them.
 fn pass_farm(n: usize, secs: u64) -> (u64, u64, bool) {
     let mut s = shield(sim_cfg());
     let a = "10.20.0.1";
-    let passes: Vec<String> = (0..n)
-        .map(|_| {
-            advance_ms(&s, 200);
-            get_pass(&mut s, a)
-        })
-        .collect();
+    // The attacker mints as many passes as the shield lets one address mint (it caps puzzle
+    // solutions per address per hour); the test then floods with all it got.
+    let mut passes: Vec<String> = Vec::new();
+    for _ in 0..n {
+        advance_ms(&s, 200);
+        if let Some(p) = try_get_pass(&mut s, a) {
+            passes.push(p);
+        }
+    }
+    let n = passes.len().max(1);
+    if passes.is_empty() {
+        passes.push(String::new());
+    }
     advance_ms(&s, 60 * SECOND);
     let t = now(&s);
     let (mut sent, mut ok, mut banned) = (0u64, 0u64, false);
@@ -36,7 +63,6 @@ fn pass_farm(n: usize, secs: u64) -> (u64, u64, bool) {
 }
 
 #[test]
-#[ignore = "REDTEAM high: one address with 8 passes gets 8x the rate and is never banned"]
 fn one_address_cannot_multiply_its_rate_by_minting_passes() {
     let base = 40 + 10 * 600; // one ordinary client in 10 minutes
     let mut worst = 0;
@@ -57,7 +83,6 @@ fn one_address_cannot_multiply_its_rate_by_minting_passes() {
 }
 
 #[test]
-#[ignore = "REDTEAM high: a flood that carries a valid pass is never struck or banned"]
 fn flooding_with_a_valid_pass_is_eventually_banned() {
     let (sent, ok, banned) = pass_farm(1, 3600);
     println!("1 address, 1 pass, 1000 req/s for 1 h: {ok} reached the origin, {} tiny 503s served, banned: {banned}", sent - ok);
@@ -65,7 +90,6 @@ fn flooding_with_a_valid_pass_is_eventually_banned() {
 }
 
 #[test]
-#[ignore = "REDTEAM high: showing 3 passes makes an address immune to bans for pass-less floods"]
 fn three_passes_do_not_buy_ban_immunity() {
     let mut s = shield(sim_cfg());
     let a = "10.21.0.1";
@@ -93,7 +117,6 @@ fn three_passes_do_not_buy_ban_immunity() {
 }
 
 #[test]
-#[ignore = "REDTEAM medium: +20% a day still compounds; the baseline can be walked up over weeks"]
 fn breaker_baseline_is_anchored_over_weeks() {
     let mut last = 0.0;
     for days in [3u64, 14, 30, 60] {
@@ -127,7 +150,6 @@ fn breaker_baseline_is_anchored_over_weeks() {
 
 /// A campus or company that has one /48: every user has their own /64 and their own pass.
 #[test]
-#[ignore = "REDTEAM high: the lowered /48 default (150 req/s) blocks a few hundred real users"]
 fn real_users_of_one_48_are_served() {
     let mut worst: f64 = 0.0;
     for users in [100usize, 300, 1000] {

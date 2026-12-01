@@ -27,7 +27,7 @@
 
 use crate::breaker::{BreakerConfig, TrustBreaker};
 use crate::challenge::Challenger;
-use crate::clock::{Clock, SECOND};
+use crate::clock::{Clock, DAY, HOUR, SECOND};
 use crate::key::ClientKey;
 use crate::persist::{self, LoadOutcome, StateSnapshot};
 use crate::ratelimit::{RateLimiter, TokenBucket};
@@ -52,6 +52,9 @@ pub struct Decision {
     pub reason: &'static str,
     pub challenge_token: Option<String>,
     pub pass_token: Option<String>,
+    /// The request carried a pass cookie that is dead (revoked, expired, wrong): the proxy
+    /// should delete the cookie so the browser starts a fresh challenge.
+    pub clear_pass: bool,
 }
 
 impl Decision {
@@ -61,6 +64,7 @@ impl Decision {
             reason,
             challenge_token: None,
             pass_token: None,
+            clear_pass: false,
         }
     }
 }
@@ -105,11 +109,15 @@ pub struct HierarchyConfig {
     /// High-trust clients count against their own group buckets, this many times larger than
     /// the ordinary ones: trust makes things cheaper, never unlimited.
     pub trusted_factor: f64,
+    /// Requests carrying a valid pass count against their own group buckets, this many times
+    /// the ordinary ones (real users of a big /48 each hold a pass; pass-less traffic keeps the
+    /// strict budget).
+    pub pass_factor: f64,
 }
 
 impl Default for HierarchyConfig {
     /// A /64 gets `rate_per_s`/`burst` (10/s, 40 by default). A /56 (a home or small office
-    /// allocation) gets 5x that, a /48 (a site: 65,536 /64s) 15x. IPv4 /24 is off by default:
+    /// allocation) gets 10x that, a /48 (a site: 65,536 /64s) 40x. IPv4 /24 is off by default:
     /// a /24 can legitimately be a whole campus or a carrier NAT; turn it on per site.
     /// Brand-new clients share 500 requests/s (burst 1000) to the whole shield.
     fn default() -> Self {
@@ -117,13 +125,13 @@ impl Default for HierarchyConfig {
             v6: vec![
                 LevelLimit {
                     prefix: 56,
-                    rate_per_s: 50.0,
-                    burst: 200.0,
+                    rate_per_s: 100.0,
+                    burst: 400.0,
                 },
                 LevelLimit {
                     prefix: 48,
-                    rate_per_s: 150.0,
-                    burst: 600.0,
+                    rate_per_s: 400.0,
+                    burst: 1600.0,
                 },
             ],
             v4: vec![],
@@ -133,6 +141,7 @@ impl Default for HierarchyConfig {
                 burst: 1000.0,
             }),
             trusted_factor: 4.0,
+            pass_factor: 4.0,
         }
     }
 }
@@ -170,6 +179,9 @@ impl HierarchyConfig {
         if !(self.trusted_factor.is_finite() && self.trusted_factor >= 1.0) {
             return Err("trusted_factor must be at least 1".into());
         }
+        if !(self.pass_factor.is_finite() && self.pass_factor >= 1.0) {
+            return Err("pass_factor must be at least 1".into());
+        }
         check("IPv6", 63, &self.v6)?;
         check("IPv4", 31, &self.v4)?;
         if let Some(b) = &self.new_clients {
@@ -202,6 +214,16 @@ pub struct ShieldStats {
     pub pass_limited: u64,
     /// Bans skipped because the address shows many distinct valid passes.
     pub shared_address_ban_skipped: u64,
+    /// Passes struck and revoked for abusing their own bucket.
+    pub passes_revoked: u64,
+    /// Requests refused because the address is in pass-only mode.
+    pub pass_only_blocked: u64,
+    /// Times a shared address went into pass-only mode instead of being banned.
+    pub pass_only_entered: u64,
+    /// Challenge solutions refused because the address hit its hourly puzzle cap.
+    pub solves_capped: u64,
+    /// Second pass on one connection (not counted as another person).
+    pub minting_suspected: u64,
 }
 
 /// What `Shield::load_state` did.
@@ -249,6 +271,16 @@ pub struct ShieldConfig {
     /// `shared_window_ms` is a shared address (CGNAT, office): it is never banned.
     pub shared_min_passes: usize,
     pub shared_window_ms: u64,
+    /// Day one of an address: its pass traffic may use this many times the per-client limit
+    /// however many passes it shows. It grows by 2 for each further day with pass traffic,
+    /// up to `shared_addr_factor`, and never beyond the number of distinct recent passes.
+    pub pass_addr_floor: f64,
+    /// Puzzle solutions accepted per address per hour (bounds pass minting).
+    pub max_solves_per_addr_hour: u32,
+    /// Revoked passes remembered (LRU-capped, persisted with the state).
+    pub max_revoked: usize,
+    /// How long a shared address stays in pass-only mode after a pass-less flood.
+    pub pass_only_ms: u64,
 }
 
 impl Default for ShieldConfig {
@@ -278,6 +310,10 @@ impl Default for ShieldConfig {
             shared_addr_factor: 8.0,
             shared_min_passes: 3,
             shared_window_ms: 10 * 60 * SECOND,
+            pass_addr_floor: 2.0,
+            max_solves_per_addr_hour: 60,
+            max_revoked: 100_000,
+            pass_only_ms: 3_600_000,
         }
     }
 }
@@ -303,6 +339,10 @@ pub struct Request<'a> {
     pub nonce: &'a str,
     pub pass_cookie: &'a str,
     pub crawler: CrawlerStatus,
+    /// Identifies the client connection (any number unique per connection). Optional: with
+    /// it, a second *different* pass on the same connection counts as minting, not as another
+    /// person behind a shared address.
+    pub conn_id: Option<u64>,
 }
 
 /// Verified crawlers get their own bucket at this multiple of the per-client rate and burst.
@@ -328,6 +368,14 @@ pub struct Shield<C: Clock> {
     /// Group buckets for High-trust clients (larger, but they exist).
     v6_trusted: Vec<(u8, RateLimiter<u64>)>,
     v4_trusted: Vec<(u8, RateLimiter<u64>)>,
+    /// Group buckets for valid-pass traffic.
+    v6_pass: Vec<(u8, RateLimiter<u64>)>,
+    v4_pass: Vec<(u8, RateLimiter<u64>)>,
+    revoked: LruCache<u64, u64>,
+    pass_strikes: LruCache<u64, Strikes>,
+    conn_pass: LruCache<u64, u64>,
+    solves: LruCache<ClientKey, (u64, u32)>,
+    pass_only: LruCache<ClientKey, u64>,
     new_budget: Option<TokenBucket>,
     crawler_limiter: RateLimiter,
     reserved_budget: TokenBucket,
@@ -336,11 +384,26 @@ pub struct Shield<C: Clock> {
     /// Pass traffic of one address, bigger than the pass-less limit.
     pass_addr_limiter: RateLimiter,
     /// Recently seen distinct valid passes per address (only earned entries; LRU-capped).
-    passes_seen: LruCache<ClientKey, Vec<(u64, u64)>>,
+    passes_seen: LruCache<ClientKey, AddrPasses>,
     pub stats: ShieldStats,
 }
 
 const MAX_PASSES_PER_ADDR: usize = 16;
+
+/// What an address has shown: recent distinct passes and on how many days it had pass traffic.
+#[derive(Default)]
+struct AddrPasses {
+    ids: Vec<(u64, u64)>,
+    active_days: u32,
+    last_day: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Normal,
+    Pass,
+    Trusted,
+}
 
 const TINY_BODY: &str = "<!doctype html><title>Busy</title>Busy, please retry shortly.";
 
@@ -371,8 +434,7 @@ impl<C: Clock> Shield<C> {
                 .collect()
         };
         let (v6_levels, v4_levels) = (mk(&cfg.hierarchy.v6), mk(&cfg.hierarchy.v4));
-        let f = cfg.hierarchy.trusted_factor;
-        let scaled = |ls: &[LevelLimit]| -> Vec<LevelLimit> {
+        let scaled = |ls: &[LevelLimit], f: f64| -> Vec<LevelLimit> {
             ls.iter()
                 .map(|l| LevelLimit {
                     prefix: l.prefix,
@@ -382,8 +444,12 @@ impl<C: Clock> Shield<C> {
                 .collect()
         };
         let (v6_trusted, v4_trusted) = (
-            mk(&scaled(&cfg.hierarchy.v6)),
-            mk(&scaled(&cfg.hierarchy.v4)),
+            mk(&scaled(&cfg.hierarchy.v6, cfg.hierarchy.trusted_factor)),
+            mk(&scaled(&cfg.hierarchy.v4, cfg.hierarchy.trusted_factor)),
+        );
+        let (v6_pass, v4_pass) = (
+            mk(&scaled(&cfg.hierarchy.v6, cfg.hierarchy.pass_factor)),
+            mk(&scaled(&cfg.hierarchy.v4, cfg.hierarchy.pass_factor)),
         );
         let rc = &cfg.reserved_challenge;
         if !(rc.rate_per_s.is_finite()
@@ -416,6 +482,15 @@ impl<C: Clock> Shield<C> {
             v4_levels,
             v6_trusted,
             v4_trusted,
+            v6_pass,
+            v4_pass,
+            revoked: LruCache::new(
+                NonZeroUsize::new(cfg.max_revoked.max(1)).unwrap_or(NonZeroUsize::MIN),
+            ),
+            pass_strikes: LruCache::new(cap),
+            conn_pass: LruCache::new(cap),
+            solves: LruCache::new(cap),
+            pass_only: LruCache::new(cap),
             new_budget,
             crawler_limiter: RateLimiter::new(
                 cfg.rate_per_s * CRAWLER_RATE_MULTIPLIER,
@@ -491,7 +566,7 @@ impl<C: Clock> Shield<C> {
                 if !self.limiter.allow(key, now, self.cfg.non_browser_factor) {
                     return self.block("rate limited (crawler claim pending)");
                 }
-                if !self.groups_allow(key, now, 1.0, false) {
+                if !self.groups_allow(key, now, 1.0, GroupKind::Normal) {
                     if self.cfg.log_only {
                         self.stats.group_would_limit += 1;
                     } else {
@@ -507,14 +582,38 @@ impl<C: Clock> Shield<C> {
             CrawlerStatus::None => {}
         }
 
-        // A valid pass is an identity. A pass issued before the client's latest ban is dead.
+        // A valid pass is an identity (its id is in the token). A pass issued before the
+        // client's latest ban is dead, and so is a revoked one.
         let epoch = self.trust.ban_count(key);
-        let pass_id = if req.is_browser && !req.pass_cookie.is_empty() {
+        let cookie_present = req.is_browser && !req.pass_cookie.is_empty();
+        let mut pass = if cookie_present {
             self.challenger
-                .verify_pass_id(key, req.pass_cookie, now_s, epoch)
+                .verify_pass_info(key, req.pass_cookie, now_s, epoch)
         } else {
             None
         };
+        let mut clear_pass = cookie_present && pass.is_none();
+        if let Some(info) = pass {
+            if self.revoked.peek(&info.id).is_some_and(|exp| *exp >= now_s) {
+                pass = None;
+                clear_pass = true;
+            }
+        }
+        let pass_id = pass.map(|i| i.id);
+
+        // Pass-only mode: this (shared) address's pass-less traffic is blocked for a while;
+        // people holding a valid pass keep working.
+        if pass_id.is_none() {
+            if let Some(until) = self.pass_only.peek(&key).copied() {
+                if until > now {
+                    self.stats.pass_only_blocked += 1;
+                    let mut d = self.block("banned: pass-less traffic of a shared address");
+                    d.clear_pass = clear_pass;
+                    return d;
+                }
+                self.pass_only.pop(&key);
+            }
+        }
 
         // With the breaker open, trust buys nothing: everyone is back to multiplier 1.
         let breaker_closed = self.breaker.is_closed(now);
@@ -527,19 +626,37 @@ impl<C: Clock> Shield<C> {
                 _ => 1.0,
             }
         };
-        if let Some(id) = pass_id {
-            // The pass has its own small bucket, and the address's pass traffic its own larger
-            // one. Over either limit: slowed down, but never a strike (strikes, and so bans,
-            // are for pass-less traffic only).
-            let ok = self.pass_limiter.allow(id, now, multiplier)
-                && self
-                    .pass_addr_limiter
-                    .allow(key, now, self.cfg.shared_addr_factor);
-            if !ok {
+        if let Some(info) = pass {
+            let id = info.id;
+            // Two different passes on one connection is minting, not two people.
+            let minting = req
+                .conn_id
+                .is_some_and(|c| match self.conn_pass.get(&c).copied() {
+                    Some(prev) if prev != id => true,
+                    Some(_) => false,
+                    None => {
+                        self.conn_pass.put(c, id);
+                        false
+                    }
+                });
+            if minting {
+                self.stats.minting_suspected += 1;
+            }
+            // The pass's own bucket: over it, the PASS is struck and, repeatedly, revoked.
+            if !self.pass_limiter.allow(id, now, multiplier) {
+                self.stats.pass_limited += 1;
+                return self.strike_pass(info.id, info.expires, now);
+            }
+            // The address's pass traffic: collective overflow throttles, it strikes nobody
+            // (innocent neighbours must not lose their passes to someone else's traffic).
+            let factor = self.addr_pass_factor(key, now);
+            if !self.pass_addr_limiter.allow(key, now, factor) {
                 self.stats.pass_limited += 1;
                 return self.block("rate limited");
             }
-            self.note_pass(key, id, now);
+            if !minting {
+                self.note_pass(key, id, now);
+            }
         } else {
             let class = if req.is_browser {
                 1.0
@@ -547,17 +664,25 @@ impl<C: Clock> Shield<C> {
                 self.cfg.non_browser_factor
             };
             if !self.limiter.allow(key, now, multiplier * class) {
-                return self.strike(key, now);
+                let mut d = self.strike(key, now);
+                d.clear_pass = clear_pass;
+                return d;
             }
         }
 
-        let trusted_groups = level == Level::High && breaker_closed;
-        if !self.groups_allow(
-            key,
-            now,
-            if trusted_groups { 1.0 } else { multiplier },
-            trusted_groups,
-        ) {
+        let kind = if level == Level::High && breaker_closed {
+            GroupKind::Trusted
+        } else if pass.is_some() {
+            GroupKind::Pass
+        } else {
+            GroupKind::Normal
+        };
+        let gm = if kind == GroupKind::Normal {
+            multiplier
+        } else {
+            1.0
+        };
+        if !self.groups_allow(key, now, gm, kind) {
             if self.cfg.log_only {
                 self.stats.group_would_limit += 1;
             } else {
@@ -575,11 +700,17 @@ impl<C: Clock> Shield<C> {
                 self.trust.reward(key, now);
                 return Decision::new(Action::Scrub, "valid pass");
             }
+            if !req.challenge_token.is_empty() && self.solves_exhausted(key, now) {
+                // Bounds pass minting: one address can only mint so many passes an hour.
+                self.stats.solves_capped += 1;
+                return self.block("too many puzzle solves from this address");
+            }
             if !req.challenge_token.is_empty()
                 && self
                     .challenger
                     .verify(key, req.challenge_token, req.nonce, now_s)
             {
+                self.record_solve(key, now);
                 self.trust.reward(key, now);
                 let epoch = self.trust.ban_count(key);
                 let mut d = Decision::new(Action::Scrub, "challenge solved");
@@ -595,6 +726,7 @@ impl<C: Clock> Shield<C> {
             }
             let mut d = Decision::new(Action::Challenge, "first contact");
             d.challenge_token = Some(self.challenger.issue(key, now_s));
+            d.clear_pass = clear_pass;
             return d;
         }
 
@@ -604,9 +736,16 @@ impl<C: Clock> Shield<C> {
         Decision::new(Action::Scrub, "unverified client")
     }
 
-    /// Remember that this address showed this valid pass (bounded: 16 per address, LRU-capped).
+    /// Remember that this address showed this valid pass (bounded: 16 per address, LRU-capped)
+    /// and count the days on which the address had pass traffic.
     fn note_pass(&mut self, key: ClientKey, id: u64, now: u64) {
-        let v = self.passes_seen.get_or_insert_mut(key, Vec::new);
+        let day = self.clock.unix_ms() / DAY;
+        let a = self.passes_seen.get_or_insert_mut(key, AddrPasses::default);
+        if a.last_day != day || a.active_days == 0 {
+            a.last_day = day;
+            a.active_days = a.active_days.saturating_add(1);
+        }
+        let v = &mut a.ids;
         if let Some(e) = v.iter_mut().find(|(i, _)| *i == id) {
             e.1 = now;
             return;
@@ -619,25 +758,93 @@ impl<C: Clock> Shield<C> {
         v.push((id, now));
     }
 
-    /// Many distinct valid passes recently: a shared address (CGNAT, office, school).
-    fn shared_address(&mut self, key: ClientKey, now: u64) -> bool {
-        let (window, min) = (self.cfg.shared_window_ms, self.cfg.shared_min_passes);
-        self.passes_seen.peek(&key).is_some_and(|v| {
-            v.iter()
+    fn recent_passes(&self, key: ClientKey, now: u64) -> usize {
+        let window = self.cfg.shared_window_ms;
+        self.passes_seen.peek(&key).map_or(0, |a| {
+            a.ids
+                .iter()
                 .filter(|(_, t)| now.saturating_sub(*t) <= window)
                 .count()
-                >= min
         })
+    }
+
+    /// Many distinct valid passes recently: a shared address (CGNAT, office, school).
+    fn shared_address(&mut self, key: ClientKey, now: u64) -> bool {
+        self.recent_passes(key, now) >= self.cfg.shared_min_passes
+    }
+
+    /// How many times the per-client limit this address's pass traffic may use: the number of
+    /// distinct recent passes, but at least the day-one floor, and at most what the address's
+    /// history over days justifies (floor + 2 per further active day, up to the maximum).
+    /// Minting eight passes today therefore buys the floor, not 8x.
+    fn addr_pass_factor(&self, key: ClientKey, now: u64) -> f64 {
+        let days = self.passes_seen.peek(&key).map_or(0, |a| a.active_days);
+        let floor = self.cfg.pass_addr_floor;
+        let earned = floor + 2.0 * days.saturating_sub(1) as f64;
+        let cap = earned.min(self.cfg.shared_addr_factor).max(floor);
+        (self.recent_passes(key, now) as f64).clamp(floor, cap)
+    }
+
+    /// Strike a pass that exceeded its own bucket; enough strikes revoke it (the proxy clears
+    /// the cookie). The address is not struck: only the pass is, so the neighbours behind a
+    /// shared address are not collateral.
+    fn strike_pass(&mut self, id: u64, expires_s: u64, now: u64) -> Decision {
+        let window = self.cfg.strike_window_ms;
+        let cooldown = self.cfg.strike_cooldown_ms;
+        let s = self.pass_strikes.get_or_insert_mut(id, || Strikes {
+            count: 0,
+            window_start_ms: now,
+            last_ms: None,
+        });
+        if now.saturating_sub(s.window_start_ms) > window {
+            *s = Strikes {
+                count: 0,
+                window_start_ms: now,
+                last_ms: None,
+            };
+        }
+        if s.last_ms.is_some_and(|l| now.saturating_sub(l) < cooldown) {
+            return self.block("rate limited");
+        }
+        s.last_ms = Some(now);
+        s.count += 1;
+        if s.count >= self.cfg.strikes_before_ban {
+            self.pass_strikes.pop(&id);
+            self.revoked.put(id, expires_s);
+            self.stats.passes_revoked += 1;
+            let mut d = self.block("pass revoked");
+            d.clear_pass = true;
+            return d;
+        }
+        self.block("rate limited")
+    }
+
+    fn solves_exhausted(&mut self, key: ClientKey, now: u64) -> bool {
+        let cap = self.cfg.max_solves_per_addr_hour;
+        match self.solves.peek(&key) {
+            Some((start, n)) if now.saturating_sub(*start) < HOUR => *n >= cap,
+            _ => false,
+        }
+    }
+
+    fn record_solve(&mut self, key: ClientKey, now: u64) {
+        let e = self.solves.get_or_insert_mut(key, || (now, 0));
+        if now.saturating_sub(e.0) >= HOUR {
+            *e = (now, 0);
+        }
+        e.1 += 1;
     }
 
     /// Finest level first; every level must allow. A request refused at one level does not
     /// use up the coarser levels' budget.
-    fn groups_allow(&mut self, key: ClientKey, now: u64, multiplier: f64, trusted: bool) -> bool {
-        let levels = match (key, trusted) {
-            (ClientKey::V4(_), false) => &mut self.v4_levels,
-            (ClientKey::V6Prefix(_), false) => &mut self.v6_levels,
-            (ClientKey::V4(_), true) => &mut self.v4_trusted,
-            (ClientKey::V6Prefix(_), true) => &mut self.v6_trusted,
+    fn groups_allow(&mut self, key: ClientKey, now: u64, multiplier: f64, kind: GroupKind) -> bool {
+        let levels = match (key, kind) {
+            (ClientKey::V4(_), GroupKind::Normal) => &mut self.v4_levels,
+            (ClientKey::V6Prefix(_), GroupKind::Normal) => &mut self.v6_levels,
+            (ClientKey::V4(_), GroupKind::Trusted) => &mut self.v4_trusted,
+            (ClientKey::V6Prefix(_), GroupKind::Trusted) => &mut self.v6_trusted,
+            (ClientKey::V4(_), GroupKind::Pass) => &mut self.v4_pass,
+            (ClientKey::V6Prefix(_), GroupKind::Pass) => &mut self.v6_pass,
         };
         for (prefix, limiter) in levels.iter_mut() {
             if let Some(g) = key.group(*prefix) {
@@ -656,6 +863,8 @@ impl<C: Clock> Shield<C> {
             .chain(self.v4_levels.iter())
             .chain(self.v6_trusted.iter())
             .chain(self.v4_trusted.iter())
+            .chain(self.v6_pass.iter())
+            .chain(self.v4_pass.iter())
             .map(|(_, l)| l.len())
             .collect()
     }
@@ -700,6 +909,19 @@ impl<C: Clock> Shield<C> {
             saved_wall_ms: wall_now_ms,
             breaker_baseline: self.breaker.baseline(),
             trust: self.trust.export(self.clock.now_ms()),
+            breaker_weekly: self.breaker.weekly(),
+            revoked_passes: self
+                .revoked
+                .iter()
+                .filter(|(_, exp)| **exp >= wall_now_ms / 1000)
+                .map(|(id, exp)| (*id, *exp))
+                .collect(),
+            address_days: self
+                .passes_seen
+                .iter()
+                .filter(|(_, a)| a.active_days >= 2)
+                .map(|(k, a)| (*k, a.active_days))
+                .collect(),
         }
     }
 
@@ -709,6 +931,25 @@ impl<C: Clock> Shield<C> {
         self.trust
             .import(&snap.trust, self.clock.now_ms(), downtime);
         self.breaker.set_baseline(snap.breaker_baseline);
+        self.breaker
+            .set_weekly(snap.breaker_weekly.0, &snap.breaker_weekly.1);
+        let wall_s = wall_now_ms / 1000;
+        for (id, exp) in &snap.revoked_passes {
+            if *exp >= wall_s {
+                self.revoked.put(*id, *exp);
+            }
+        }
+        let today = self.clock.unix_ms() / DAY;
+        for (k, days) in &snap.address_days {
+            self.passes_seen.put(
+                *k,
+                AddrPasses {
+                    ids: Vec::new(),
+                    active_days: (*days).min(10_000),
+                    last_day: today,
+                },
+            );
+        }
     }
 
     /// Write the state file atomically. Call it periodically and on shutdown.
@@ -756,9 +997,15 @@ impl<C: Clock> Shield<C> {
         self.trust.strike(key, now);
         if count >= self.cfg.strikes_before_ban {
             if self.shared_address(key, now) {
-                // Many distinct people use this address: throttled, never banned.
+                // Many distinct people use this address: not banned, but its pass-less
+                // traffic is blocked for the ban time (pass-only mode). Pass holders keep
+                // working, a pass-less flood gets nothing.
+                self.strikes.pop(&key);
+                self.pass_only
+                    .put(key, now.saturating_add(self.cfg.pass_only_ms));
+                self.stats.pass_only_entered += 1;
                 self.stats.shared_address_ban_skipped += 1;
-                return self.block("rate limited");
+                return self.block("banned: pass-less traffic of a shared address");
             }
             self.strikes.pop(&key);
             self.trust.ban(key, now);

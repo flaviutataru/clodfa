@@ -149,8 +149,7 @@ impl Challenger {
         format!("{expires}.{rand}.{sig}")
     }
 
-    /// Verify a pass; on success returns its identity (a number derived from its signature),
-    /// which differs for every pass ever issued. `now_s` is Unix time.
+    /// Verify a pass; on success returns its identity (see `verify_pass_info`).
     pub fn verify_pass_id(
         &self,
         key: ClientKey,
@@ -158,6 +157,20 @@ impl Challenger {
         now_s: u64,
         epoch: u32,
     ) -> Option<u64> {
+        self.verify_pass_info(key, token, now_s, epoch)
+            .map(|i| i.id)
+    }
+
+    /// Verify a pass. A pass is `{expires}.{id}.{sig}`: the id is 64 random bits chosen when
+    /// the pass is issued (and covered by the signature), so every pass ever issued has its
+    /// own identity, which the shield can strike and revoke. `now_s` is Unix time.
+    pub fn verify_pass_info(
+        &self,
+        key: ClientKey,
+        token: &str,
+        now_s: u64,
+        epoch: u32,
+    ) -> Option<PassInfo> {
         if !plain(token, 80) {
             return None;
         }
@@ -175,8 +188,21 @@ impl Challenger {
         ) {
             return None;
         }
-        u64::from_str_radix(parts[2].get(..16)?, 16).ok()
+        if parts[1].len() != 16 {
+            return None;
+        }
+        let id = u64::from_str_radix(parts[1], 16).ok()?;
+        Some(PassInfo { id, expires })
     }
+}
+
+/// What a valid pass tells the shield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassInfo {
+    /// The pass identity (64 random bits).
+    pub id: u64,
+    /// Unix expiry, seconds.
+    pub expires: u64,
 }
 
 /// Reference solver (what the browser JS does). Used in tests.
