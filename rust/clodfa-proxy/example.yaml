@@ -15,6 +15,15 @@ pass_ttl_s: 86400       # pass cookie lifetime (one day)
 block_mode: tiny503     # tiny503 (SEO-safe "busy" page) or drop
 flood_mode: shed        # when the new-client budget is empty: shed (tiny 503 for every new client)
                         # or tiered (new browsers still get a challenge from a small reserve)
+log_only: false         # true: count what the flood budgets would refuse, refuse nothing (first days)
+challenge_bandwidth_mbit: 0     # upload you accept to spend on challenges in a flood; sizes the reserve:
+                                # challenges/s = mbit x 1,000,000 / 8 / ~980 bytes (100 -> ~12,800/s)
+under_attack: off       # off | on | auto (on/auto need challenge_bandwidth_mbit; no-JS visitors not served while on)
+under_attack_engage_ratio: 0.2   # auto: share of requests meeting an empty new-client budget...
+under_attack_engage_s: 120       # ...for this long switches it on
+under_attack_release_ratio: 0.05 # auto: at or below this...
+under_attack_release_s: 600      # ...for this long switches it off
+stats_listen: ""        # e.g. 127.0.0.1:9090 (loopback only): responses and bytes out per kind, shield counters
 secure_cookie: false    # true when TLS is terminated in front of Clodfa
 
 header_read_timeout_s: 10

@@ -184,7 +184,7 @@ fn log_only_also_covers_group_limits() {
         assert_eq!(s.decide(&req(&a, true)).action, Action::Challenge);
     }
     assert_eq!(s.stats.group_limited, 0);
-    assert!(s.stats.group_would_limit > 2000);
+    assert!(s.stats.group_would_limit > 1000);
 }
 
 #[test]
@@ -206,8 +206,8 @@ fn high_trust_counts_against_its_own_larger_group_buckets() {
     let mut c = ShieldConfig::default();
     c.hierarchy.new_clients = None;
     let mut s = shield(c);
-    // 3000 High clients of one /48, each one request: /48 trusted bucket = 4 x 600.
-    let keys: Vec<String> = (0..3000u32)
+    // 8000 High clients of one /48, each one request: /48 trusted bucket = 4 x 1600.
+    let keys: Vec<String> = (0..8000u32)
         .map(|n| format!("2001:db8:abcd:{n:x}::1"))
         .collect();
     for a in &keys {
@@ -224,14 +224,14 @@ fn high_trust_counts_against_its_own_larger_group_buckets() {
         .filter(|a| s.decide(&req(a, false)).action == Action::Direct)
         .count();
     assert_eq!(
-        direct, 2400,
+        direct, 6400,
         "bounded at the trusted /48 burst, not unlimited"
     );
-    assert_eq!(s.stats.group_limited, 600);
+    assert_eq!(s.stats.group_limited, 1600);
 }
 
 #[test]
-fn shared_address_with_many_valid_passes_is_never_banned() {
+fn shared_address_flood_goes_pass_only_and_pass_holders_keep_working() {
     let mut s = shield(ShieldConfig {
         difficulty: 4,
         ..Default::default()
@@ -262,15 +262,23 @@ fn shared_address_with_many_valid_passes_is_never_banned() {
         });
         assert_eq!(d.reason, "valid pass");
     }
-    // A pass-less flood from the same address: throttled, struck, but never banned.
+    // A pass-less flood from the same address: the address is not banned (that would take
+    // the pass holders down with it), but its pass-less traffic is blocked: pass-only mode.
     for round in 0..6 {
         for _ in 0..100 {
             s.decide(&req(a, false));
         }
         s.clock().advance_s(11 + round);
     }
-    assert!(s.stats.shared_address_ban_skipped > 0);
-    assert_ne!(s.decide(&req(a, false)).reason, "banned");
+    assert!(s.stats.pass_only_entered > 0);
+    assert_eq!(
+        s.trust.ban_count(ClientKey::parse(a).unwrap()),
+        0,
+        "no address ban"
+    );
+    let d = s.decide(&req(a, false));
+    assert_eq!(d.action, Action::Tiny503, "pass-less traffic gets nothing");
+    assert!(d.reason.starts_with("banned: pass-less"), "{}", d.reason);
     // Pass holders keep working through the flood.
     let d = s.decide(&Request {
         addr: a,
@@ -308,7 +316,7 @@ fn an_address_with_one_pass_is_still_banned_for_a_flood() {
 }
 
 #[test]
-fn valid_pass_requests_are_limited_by_their_own_bucket_without_strikes() {
+fn a_pass_over_its_own_bucket_is_struck_and_revoked_not_the_address() {
     let mut s = shield(ShieldConfig {
         difficulty: 4,
         ..Default::default()
@@ -328,7 +336,8 @@ fn valid_pass_requests_are_limited_by_their_own_bucket_without_strikes() {
         .pass_token
         .unwrap();
     let mut ok = 0;
-    for round in 0..5 {
+    let mut clear_seen = false;
+    for round in 0..3 {
         for _ in 0..200 {
             let d = s.decide(&Request {
                 addr: a,
@@ -337,15 +346,31 @@ fn valid_pass_requests_are_limited_by_their_own_bucket_without_strikes() {
                 ..Default::default()
             });
             ok += (d.action == Action::Scrub) as u32;
+            clear_seen |= d.clear_pass;
         }
         s.clock().advance_s(11 + round);
     }
-    assert!((40 * 5 / 2..5 * 200).contains(&ok), "{ok}");
-    assert_ne!(
-        s.decide(&req(a, true)).reason,
-        "banned",
-        "no strikes for pass traffic"
+    assert!((40..3 * 200).contains(&ok), "{ok}");
+    assert_eq!(
+        s.stats.passes_revoked, 1,
+        "the pass, struck three times, is revoked"
     );
+    assert!(clear_seen, "the proxy is told to clear the cookie");
+    assert_eq!(
+        s.trust.ban_count(ClientKey::parse(a).unwrap()),
+        0,
+        "the address is not banned for it"
+    );
+    // The dead cookie now behaves like no cookie: a challenge, with clear_pass set.
+    s.clock().advance_s(30);
+    let d = s.decide(&Request {
+        addr: a,
+        is_browser: true,
+        pass_cookie: &pass,
+        ..Default::default()
+    });
+    assert_eq!(d.action, Action::Challenge);
+    assert!(d.clear_pass);
     assert!(s.stats.pass_limited > 0);
 }
 

@@ -122,7 +122,7 @@ async fn browser_is_challenged_solves_gets_cookie_and_is_proxied() {
     assert!(r
         .header("Content-Security-Policy")
         .unwrap()
-        .contains("script-src 'sha256-"));
+        .contains("script-src 'self';"));
     assert!(
         !r.body.contains("UPSTREAM"),
         "challenge served by the proxy"

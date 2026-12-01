@@ -149,8 +149,7 @@ impl Challenger {
         format!("{expires}.{rand}.{sig}")
     }
 
-    /// Verify a pass; on success returns its identity (a number derived from its signature),
-    /// which differs for every pass ever issued. `now_s` is Unix time.
+    /// Verify a pass; on success returns its identity (see `verify_pass_info`).
     pub fn verify_pass_id(
         &self,
         key: ClientKey,
@@ -158,6 +157,20 @@ impl Challenger {
         now_s: u64,
         epoch: u32,
     ) -> Option<u64> {
+        self.verify_pass_info(key, token, now_s, epoch)
+            .map(|i| i.id)
+    }
+
+    /// Verify a pass. A pass is `{expires}.{id}.{sig}`: the id is 64 random bits chosen when
+    /// the pass is issued (and covered by the signature), so every pass ever issued has its
+    /// own identity, which the shield can strike and revoke. `now_s` is Unix time.
+    pub fn verify_pass_info(
+        &self,
+        key: ClientKey,
+        token: &str,
+        now_s: u64,
+        epoch: u32,
+    ) -> Option<PassInfo> {
         if !plain(token, 80) {
             return None;
         }
@@ -175,7 +188,52 @@ impl Challenger {
         ) {
             return None;
         }
-        u64::from_str_radix(parts[2].get(..16)?, 16).ok()
+        if parts[1].len() != 16 {
+            return None;
+        }
+        let id = u64::from_str_radix(parts[1], 16).ok()?;
+        Some(PassInfo { id, expires })
+    }
+}
+
+/// What a valid pass tells the shield.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassInfo {
+    /// The pass identity (64 random bits).
+    pub id: u64,
+    /// Unix expiry, seconds.
+    pub expires: u64,
+}
+
+/// A cheap, cloneable handle that mints challenge tokens with the same secret, difficulty and
+/// lifetime as the [`Challenger`] it came from, without touching its replay table. Lets the
+/// caller issue tokens outside the shield's lock (see `Shield::decide_deferred`).
+#[derive(Clone)]
+pub struct Minter {
+    secret: [u8; 32],
+    difficulty: u32,
+    ttl_s: u64,
+}
+
+impl Minter {
+    /// Same format and signature as [`Challenger::issue`]. `now_s` is Unix time.
+    pub fn issue(&self, key: ClientKey, now_s: u64) -> String {
+        let expires = now_s + self.ttl_s;
+        let rand = Challenger::rand_hex();
+        let mut m = <HmacSha256 as KeyInit>::new_from_slice(&self.secret).expect("any key length");
+        m.update(format!("{key}|{expires}|{}|{rand}", self.difficulty).as_bytes());
+        let sig = hex(&m.finalize().into_bytes())[..32].to_string();
+        format!("{expires}.{}.{rand}.{sig}", self.difficulty)
+    }
+}
+
+impl Challenger {
+    pub fn minter(&self) -> Minter {
+        Minter {
+            secret: self.secret,
+            difficulty: self.difficulty,
+            ttl_s: self.ttl_s,
+        }
     }
 }
 
@@ -232,6 +290,22 @@ mod tests {
         let v = format!("0{t}");
         let n = solve(&v).unwrap();
         assert!(!c.verify(k("192.0.2.1"), &v, &n, 1), "zero-padded variant");
+    }
+
+    #[test]
+    fn minter_tokens_verify_like_issued_ones() {
+        let mut c = Challenger::new(None, 8, 120, 100);
+        let m = c.minter();
+        let t = m.issue(k("192.0.2.1"), 0);
+        let n = solve(&t).unwrap();
+        assert!(!c.verify(k("192.0.2.2"), &t, &n, 1), "bound to the client");
+        assert!(c.verify(k("192.0.2.1"), &t, &n, 1));
+        assert!(!c.verify(k("192.0.2.1"), &t, &n, 1), "replay still refused");
+        let other = Challenger::new(None, 8, 120, 100)
+            .minter()
+            .issue(k("192.0.2.1"), 0);
+        let n = solve(&other).unwrap();
+        assert!(!c.verify(k("192.0.2.1"), &other, &n, 1), "other secret");
     }
 
     #[test]

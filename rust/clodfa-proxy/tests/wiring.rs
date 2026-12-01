@@ -363,3 +363,162 @@ async fn stalled_upload_is_cut() {
         "{out}"
     );
 }
+
+// ------------------------------------------------------------ pass revocation, conn id
+
+async fn start_proxy(
+    upstream: SocketAddr,
+    yaml: &str,
+    tweak: impl FnOnce(&mut clodfa_proxy::config::Settings),
+) -> (SocketAddr, Arc<clodfa_proxy::Proxy>) {
+    let mut f = FileConfig::from_yaml(yaml).unwrap();
+    f.listen = "127.0.0.1:0".into();
+    f.upstream = format!("http://{upstream}");
+    let mut s = f.validate().unwrap();
+    tweak(&mut s);
+    let server = Server::bind_with_resolver(s, None).await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let p = server.proxy();
+    tokio::spawn(server.run(std::future::pending()));
+    (addr, p)
+}
+
+/// Solve a challenge as `extra` and return the `clodfa_pass=…` pair.
+async fn earn_pass(addr: SocketAddr, extra: &str) -> String {
+    let page = raw(addr, &get(&format!("{BROWSER}{extra}"))).await;
+    let start = page.find("data-t=\"").expect("challenge") + 8;
+    let token = page[start..].split('"').next().unwrap().to_string();
+    let form = format!("token={token}&nonce={}", solve(&token).unwrap());
+    let ok = raw(
+        addr,
+        &format!(
+            "POST /__clodfa/verify HTTP/1.1\r\nHost: h\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{form}",
+            form.len()
+        ),
+    )
+    .await;
+    ok.lines()
+        .find_map(|l| l.strip_prefix("Set-Cookie: "))
+        .expect("pass cookie")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+const CLEARED: &str = "Set-Cookie: clodfa_pass=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax";
+
+#[tokio::test]
+async fn forged_cookie_is_cleared_and_challenged() {
+    let up = dummy_upstream().await;
+    let (px, _) = start_proxy(up, "difficulty: 8", |_| {}).await;
+    let r = raw(
+        px,
+        &get(&format!(
+            "{BROWSER}Cookie: clodfa_pass=1999999999.0011223344556677.00112233445566778899aabbccddeeff\r\n"
+        )),
+    )
+    .await;
+    assert!(
+        r.starts_with("HTTP/1.1 503") && r.contains("data-t="),
+        "{r}"
+    );
+    assert!(r.lines().any(|l| l == CLEARED), "{r}");
+    // No cookie, nothing to clear.
+    let r = raw(px, &get(BROWSER)).await;
+    assert!(!r.contains("Max-Age=0"), "{r}");
+}
+
+#[tokio::test]
+async fn revoked_pass_is_cleared_and_re_challenged() {
+    let up = dummy_upstream().await;
+    let (px, proxy) = start_proxy(up, "difficulty: 8\nrate: 1\nburst: 2", |s| {
+        s.shield.strike_cooldown_ms = 0;
+        s.shield.strikes_before_ban = 2;
+    })
+    .await;
+    let pass = earn_pass(px, "").await;
+    let with_pass = get(&format!("{BROWSER}Cookie: {pass}\r\n"));
+    // Flood with the pass until the shield revokes it.
+    let mut revoked = None;
+    for _ in 0..50 {
+        let r = raw(px, &with_pass).await;
+        if r.contains(CLEARED) {
+            revoked = Some(r);
+            break;
+        }
+    }
+    let r = revoked.expect("pass revoked within 50 requests");
+    assert!(r.starts_with("HTTP/1.1 503"), "{r}");
+    assert!(
+        proxy.stats_text().contains("passes_revoked: 1"),
+        "{}",
+        proxy.stats_text()
+    );
+    // Later, the dead pass gets a challenge plus the clearing cookie, never the origin.
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let r = raw(px, &with_pass).await;
+    assert!(!r.contains("UPSTREAM"), "{r}");
+    assert!(r.contains(CLEARED), "{r}");
+}
+
+/// Two requests on one keep-alive connection; returns both responses.
+async fn two_on_one_connection(addr: SocketAddr, a: &str, b: &str) -> (String, String) {
+    let mut s = TcpStream::connect(addr).await.unwrap();
+    let mut out = Vec::new();
+    for req in [a, b] {
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut got = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = s.read(&mut buf).await.unwrap();
+            assert!(n > 0, "closed early");
+            got.extend_from_slice(&buf[..n]);
+            if let Some(h) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&got[..h]).to_ascii_lowercase();
+                let cl: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length: "))
+                    .map_or(0, |v| v.trim().parse().unwrap());
+                if got.len() >= h + 4 + cl {
+                    break;
+                }
+            }
+        }
+        out.push(String::from_utf8_lossy(&got).into_owned());
+    }
+    (out.remove(0), out.remove(0))
+}
+
+#[tokio::test]
+async fn two_passes_on_one_connection_count_as_minting() {
+    let up = dummy_upstream().await;
+    let (px, proxy) = start_proxy(up, "difficulty: 8", |_| {}).await;
+    let (p1, p2) = (earn_pass(px, "").await, earn_pass(px, "").await);
+    assert_ne!(p1, p2);
+    let keep = |p: &str| format!("GET / HTTP/1.1\r\nHost: h\r\n{BROWSER}Cookie: {p}\r\n\r\n");
+    let minting = |p: &clodfa_proxy::Proxy| {
+        let t = p.stats_text();
+        let at = t.find("minting_suspected: ").unwrap() + "minting_suspected: ".len();
+        t[at..]
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+
+    // Two people behind one address: one pass per connection, no suspicion.
+    raw(px, &get(&format!("{BROWSER}Cookie: {p1}\r\n"))).await;
+    raw(px, &get(&format!("{BROWSER}Cookie: {p2}\r\n"))).await;
+    assert_eq!(minting(&proxy), 0);
+    // The same pass twice on one connection: fine.
+    let (a, b) = two_on_one_connection(px, &keep(&p1), &keep(&p1)).await;
+    assert!(a.contains("UPSTREAM") && b.contains("UPSTREAM"));
+    assert_eq!(minting(&proxy), 0);
+    // Two different passes on one connection: minting.
+    let (a, b) = two_on_one_connection(px, &keep(&p1), &keep(&p2)).await;
+    assert!(a.contains("UPSTREAM"), "{a}");
+    assert!(b.starts_with("HTTP/1.1"), "{b}");
+    assert_eq!(minting(&proxy), 1, "{}", proxy.stats_text());
+}
