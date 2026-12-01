@@ -38,6 +38,64 @@ enum Mode {
     NoBudget,
 }
 
+/// Same formula as the proxy's `reserve_for_bandwidth`: challenges per second that `mbit` of
+/// upload pays for; burst = one second's worth.
+fn reserve_for_bandwidth(mbit: f64) -> clodfa_shield::shield::NewClientBudget {
+    let rate = (mbit * 1_000_000.0 / 8.0 / AFTER.page as f64).max(1.0);
+    clodfa_shield::shield::NewClientBudget {
+        rate_per_s: rate,
+        burst: rate,
+    }
+}
+
+/// The proxy's automatic under-attack switch, copied from clodfa-proxy/src/attack.rs (pub at
+/// ac23e23) with the shipped defaults: every 10 s, the share of requests that met an empty
+/// new-client budget; on at >= 0.2 for 120 s (and >= 100 requests per window), off at <= 0.05
+/// for 600 s. Engaged = Tiered with the bandwidth-sized reserve; released = base mode.
+struct AutoSwitch {
+    engaged: bool,
+    high_since: Option<u64>,
+    low_since: Option<u64>,
+}
+const AUTO_WINDOW_MS: u64 = 10_000;
+impl AutoSwitch {
+    fn observe(&mut self, pressure: u64, requests: u64, now_s: u64) -> Option<bool> {
+        let ratio = if requests == 0 {
+            0.0
+        } else {
+            pressure as f64 / requests as f64
+        };
+        let high = requests >= 100 && ratio >= 0.2;
+        let low = ratio <= 0.05;
+        if !self.engaged {
+            self.low_since = None;
+            if !high {
+                self.high_since = None;
+                return None;
+            }
+            let since = *self.high_since.get_or_insert(now_s);
+            if now_s.saturating_sub(since) >= 120 {
+                self.engaged = true;
+                self.high_since = None;
+                return Some(true);
+            }
+        } else {
+            self.high_since = None;
+            if !low {
+                self.low_since = None;
+                return None;
+            }
+            let since = *self.low_since.get_or_insert(now_s);
+            if now_s.saturating_sub(since) >= 600 {
+                self.engaged = false;
+                self.low_since = None;
+                return Some(false);
+            }
+        }
+        None
+    }
+}
+
 /// The ONLY function that knows how a mode maps to a `ShieldConfig`.
 /// `None` = this build of the shield cannot do that mode yet (the run is skipped and reported).
 fn configure(mode: Mode) -> Option<ShieldConfig> {
@@ -58,18 +116,14 @@ fn configure(mode: Mode) -> Option<ShieldConfig> {
                 Reserve::Shipped => {}
                 Reserve::PerSecond(r) => cfg.reserved_challenge = fixed(r),
                 Reserve::Unbounded => cfg.reserved_challenge = fixed(1e9),
-                // TODO(after merge of S5): replace the next line with the shipped knob,
-                //     cfg.challenge_bandwidth_mbit = Some(mbit);
-                // (or whatever it is called), and nothing else. Until then: half the link,
-                // divided by the placeholder page size.
-                Reserve::SizedForLink(mbit) => {
-                    cfg.reserved_challenge = fixed(0.5 * mbit * 125_000.0 / AFTER.page as f64)
-                }
+                // The shipped knob `challenge_bandwidth_mbit` lives in the proxy config; this
+                // is its formula (clodfa-proxy/src/config.rs, reserve_for_bandwidth) with the
+                // measured challenge size. Rule S.1: knob = link size, nothing else tuned.
+                Reserve::SizedForLink(mbit) => cfg.reserved_challenge = reserve_for_bandwidth(mbit),
             }
         }
-        // TODO(after merge of S7): set the shipped under-attack switch to `auto` here, e.g.
-        //     Mode::Auto => cfg.under_attack = clodfa_shield::UnderAttack::Auto,
-        Mode::Auto => return None,
+        // Auto starts in the shipped base mode (Shed); `run` flips it with the proxy's rule.
+        Mode::Auto => cfg.flood_mode = clodfa_shield::FloodMode::Shed,
         Mode::NoBudget => cfg.hierarchy.new_clients = None,
     }
     Some(cfg)
@@ -88,10 +142,10 @@ const BEFORE: Sizes = Sizes {
     page: 3400,
     script: 0,
 };
-/// PLACEHOLDER until the proxy agent's measured sizes are merged: replace these two numbers
-/// with the byte length of the real responses (headers included) and change nothing else.
+/// Measured by the proxy agent on the merged code (pub at ac23e23): challenge response 976 B
+/// on the wire, solver.<hash>.js 2,400 B, cacheable for a year. (Placeholders were 1000/2400.)
 const AFTER: Sizes = Sizes {
-    page: 1000,
+    page: 976,
     script: 2400,
 };
 const LINK_SMALL_MBIT: f64 = 100.0;
@@ -314,6 +368,8 @@ struct Metrics {
     sec_ch: Vec<u32>,
     sec_tiny: Vec<u32>,
     sec_js: Vec<u32>,
+    /// Seconds after the flood started at which the automatic switch engaged.
+    auto_on_s: Vec<u64>,
 }
 
 fn median(v: &mut [u64]) -> Option<u64> {
@@ -329,7 +385,13 @@ fn reached_origin(a: Action) -> bool {
 }
 
 /// Run one scenario. `scale` shrinks bot counts and durations for the quick self-tests.
-fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
+/// `auto_mbit`: `Some(link)` runs the proxy's automatic under-attack switch on top of `cfg`.
+fn run_auto(
+    sc: &Scenario,
+    cfg: ShieldConfig,
+    scale: u64,
+    auto_mbit: Option<f64>,
+) -> (Metrics, f64) {
     let t0 = 1000 * DAY;
     let clock = FakeClock::default();
     clock.t.set(t0);
@@ -483,9 +545,37 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
         n += 1;
     }
     let wall = Instant::now();
+    let base_mode = s.flood_mode();
+    let base_reserve = ShieldConfig::default().reserved_challenge;
+    let mut sw = AutoSwitch {
+        engaged: false,
+        high_since: None,
+        low_since: None,
+    };
+    let (mut next_tick, mut last_p, mut last_n) = (start + AUTO_WINDOW_MS, 0u64, 0u64);
     while let Some(Reverse((now, _, _, idx))) = heap.pop() {
         if now >= end {
             break;
+        }
+        while let (Some(mbit), true) = (auto_mbit, now >= next_tick) {
+            let st = &s.stats;
+            let p = st.new_client_shed + st.new_client_would_shed + st.reserved_challenge_issued;
+            let flip = sw.observe(p - last_p, m.decisions - last_n, (next_tick - start) / 1000);
+            (last_p, last_n) = (p, m.decisions);
+            match flip {
+                Some(true) => {
+                    m.auto_on_s.push((next_tick.saturating_sub(fs)) / 1000);
+                    s.set_flood_mode(clodfa_shield::FloodMode::Tiered);
+                    s.set_reserved_challenge(reserve_for_bandwidth(mbit))
+                        .unwrap();
+                }
+                Some(false) => {
+                    s.set_flood_mode(base_mode);
+                    s.set_reserved_challenge(base_reserve.clone()).unwrap();
+                }
+                None => {}
+            }
+            next_tick += AUTO_WINDOW_MS;
         }
         s.clock().t.set(now);
         let in_window = now >= win_lo && now < win_hi;
@@ -645,6 +735,10 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
     m.shed = s.stats.new_client_shed;
     m.group_limited = s.stats.group_limited;
     (m, wall_s)
+}
+
+fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
+    run_auto(sc, cfg, scale, None)
 }
 
 // ------------------------------------------------------------------ pre-registered scoring
@@ -864,6 +958,12 @@ fn flood_mode_benchmark() {
             full: false,
         },
         Row {
+            label: "sweep: Tiered, knob at half the link",
+            mode: Mode::Tiered(Reserve::SizedForLink(LINK_SMALL_MBIT / 2.0)),
+            link_mbit: LINK_SMALL_MBIT,
+            full: false,
+        },
+        Row {
             label: "sweep: Tiered 2000",
             mode: Mode::Tiered(Reserve::PerSecond(2000.0)),
             link_mbit: LINK_SMALL_MBIT,
@@ -890,7 +990,7 @@ fn flood_mode_benchmark() {
     ];
     let all = scenarios();
     let weight_sum: f64 = all.iter().map(|s| s.weight).sum();
-    println!("\nSizes: before = page {} B inline; after = page {} B + script {} B cached (PLACEHOLDER until measured); tiny 503 = {} B", BEFORE.page, AFTER.page, AFTER.script, tiny_503().len());
+    println!("\nSizes: before = page {} B inline; after = page {} B + script {} B cached (measured); tiny 503 = {} B", BEFORE.page, AFTER.page, AFTER.script, tiny_503().len());
     println!("\n| scenario | config | N js new in % | J no-JS % | R % | A % | bot origin req/s | challenges/s | out before: mean % of link | out after: mean / peak % of link | score S |");
     println!("|---|---|---|---|---|---|---|---|---|---|---|");
     // per row: overall, per-scenario origin req/s, calm score, H1 ok
@@ -913,7 +1013,14 @@ fn flood_mode_benchmark() {
             if !row.full && !sc.id.starts_with("polite") {
                 continue;
             }
-            let (m, _) = run(sc, configure(row.mode).unwrap(), 1);
+            let auto = (row.mode == Mode::Auto).then_some(row.link_mbit);
+            let (m, _) = run_auto(sc, configure(row.mode).unwrap(), 1, auto);
+            if !m.auto_on_s.is_empty() {
+                println!(
+                    "NOTE {}: auto engaged {:?} s after the flood started",
+                    sc.id, m.auto_on_s
+                );
+            }
             let (total, n, j, _) = score_s(sc, &m);
             let (mb, _) = bytes_out(&m, BEFORE);
             let (ma, pa) = bytes_out(&m, AFTER);
