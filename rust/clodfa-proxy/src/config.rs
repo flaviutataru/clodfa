@@ -2,6 +2,7 @@
 //!
 //! Every error is a plain-language sentence that says what is wrong and how to fix it.
 
+use clodfa_shield::crawler::{load_ranges_json, CidrSet, CrawlerProfile, RangeLimits};
 use clodfa_shield::ShieldConfig;
 use hyper::Uri;
 use serde::Deserialize;
@@ -46,6 +47,38 @@ pub struct FileConfig {
     pub max_connections: usize,
     /// Clients tracked at most in each shield table (LRU-capped).
     pub max_tracked: usize,
+    /// Open connections per client address (IPv6 grouped by /64). Kept generous and never
+    /// tightened under load: many people can share one address (carrier NAT, offices).
+    /// Trusted proxies are exempt.
+    pub max_connections_per_client: u32,
+    /// New connections per second per client address (burst = 3x).
+    pub new_connections_per_s: f64,
+    /// Minimum upload speed for request headers and bodies, in bytes per second; slower
+    /// clients are disconnected (slowloris defence).
+    pub min_data_rate_bytes_per_s: u64,
+    /// Hard limit for receiving one request's headers, however fast the client is.
+    pub header_max_s: u64,
+    /// Hard limit for receiving one request body.
+    pub body_max_s: u64,
+    /// Folder for the shield's secret and saved state (bans, trust). Empty = nothing kept:
+    /// a restart forgets bans and logs every visitor out of their pass. Recommended:
+    /// /var/lib/clodfa (created if missing, private to the clodfa user).
+    pub state_dir: String,
+    /// How often the shield state is saved, in seconds (also saved on shutdown).
+    pub save_interval_s: u64,
+    /// Check search-engine crawlers (Googlebot, Bingbot, Applebot, YandexBot) by reverse DNS.
+    pub crawler_dns: bool,
+    /// Published crawler IP range files (JSON as published by Google/Bing), loaded at start.
+    pub crawler_ranges: Vec<RangeFile>,
+}
+
+/// One published range file for a crawler operator.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RangeFile {
+    /// `google`, `bing`, `apple` or `yandex`.
+    pub operator: String,
+    pub file: String,
 }
 
 impl Default for FileConfig {
@@ -67,6 +100,15 @@ impl Default for FileConfig {
             upstream_timeout_s: 30,
             max_connections: 10_000,
             max_tracked: 500_000,
+            max_connections_per_client: 100,
+            new_connections_per_s: 20.0,
+            min_data_rate_bytes_per_s: 500,
+            header_max_s: 30,
+            body_max_s: 300,
+            state_dir: String::new(),
+            save_interval_s: 60,
+            crawler_dns: true,
+            crawler_ranges: Vec::new(),
         }
     }
 }
@@ -162,6 +204,17 @@ pub struct Settings {
     pub body_read_timeout: Duration,
     pub upstream_timeout: Duration,
     pub max_connections: usize,
+    pub max_connections_per_client: u32,
+    pub new_connections_per_s: f64,
+    pub min_data_rate_bytes_per_s: u64,
+    pub header_max: Duration,
+    pub body_max: Duration,
+    /// `None`: nothing persisted (warned at start).
+    pub state_dir: Option<std::path::PathBuf>,
+    pub save_interval: Duration,
+    pub crawler_dns: bool,
+    /// Published ranges per crawler profile index (`CrawlerProfile::defaults()` order).
+    pub crawler_ranges: Vec<(usize, CidrSet)>,
 }
 
 impl Settings {
@@ -291,6 +344,35 @@ impl FileConfig {
         if self.max_connections == 0 || self.max_tracked == 0 {
             return err("max_connections and max_tracked must be at least 1");
         }
+        if self.max_connections_per_client == 0 {
+            return err("max_connections_per_client must be at least 1 (100 is a safe default)");
+        }
+        if !(self.new_connections_per_s.is_finite() && self.new_connections_per_s > 0.0) {
+            return err("new_connections_per_s must be a positive number (example: 20)");
+        }
+        if self.min_data_rate_bytes_per_s == 0 {
+            return err("min_data_rate_bytes_per_s must be at least 1 (500 is a safe default)");
+        }
+        for (name, v) in [
+            ("header_max_s", self.header_max_s),
+            ("body_max_s", self.body_max_s),
+            ("save_interval_s", self.save_interval_s),
+        ] {
+            if v == 0 {
+                return err(format!("{name} must be at least 1 second"));
+            }
+        }
+        if self.header_max_s < self.header_read_timeout_s {
+            return err("header_max_s must be at least header_read_timeout_s");
+        }
+        if self.body_max_s < self.body_read_timeout_s {
+            return err("body_max_s must be at least body_read_timeout_s");
+        }
+        let state_dir = match self.state_dir.trim() {
+            "" => None,
+            d => Some(std::path::PathBuf::from(d)),
+        };
+        let crawler_ranges = load_crawler_ranges(&self.crawler_ranges)?;
         Ok(Settings {
             listen,
             upstream,
@@ -311,8 +393,50 @@ impl FileConfig {
             body_read_timeout: Duration::from_secs(self.body_read_timeout_s),
             upstream_timeout: Duration::from_secs(self.upstream_timeout_s),
             max_connections: self.max_connections,
+            max_connections_per_client: self.max_connections_per_client,
+            new_connections_per_s: self.new_connections_per_s,
+            min_data_rate_bytes_per_s: self.min_data_rate_bytes_per_s,
+            header_max: Duration::from_secs(self.header_max_s),
+            body_max: Duration::from_secs(self.body_max_s),
+            state_dir,
+            save_interval: Duration::from_secs(self.save_interval_s),
+            crawler_dns: self.crawler_dns,
+            crawler_ranges,
         })
     }
+}
+
+/// Read and check every published range file; all of an operator's files are merged.
+/// A file that fails the safety checks (too broad, too big, empty, garbled) stops start-up:
+/// silently ignoring it would challenge the real crawler.
+fn load_crawler_ranges(files: &[RangeFile]) -> Result<Vec<(usize, CidrSet)>, ConfigError> {
+    let profiles = CrawlerProfile::defaults();
+    let mut out: Vec<(usize, CidrSet)> = Vec::new();
+    for f in files {
+        let op = f.operator.trim().to_ascii_lowercase();
+        let Some(idx) = profiles.iter().position(|p| p.name == op) else {
+            let names: Vec<&str> = profiles.iter().map(|p| p.name).collect();
+            return err(format!(
+                "crawler_ranges: unknown operator '{}'; use one of: {}",
+                f.operator,
+                names.join(", ")
+            ));
+        };
+        let text = std::fs::read_to_string(&f.file).map_err(|e| {
+            ConfigError(format!("crawler_ranges: could not read '{}': {e}", f.file))
+        })?;
+        let list = load_ranges_json(&text, &RangeLimits::default()).map_err(|e| {
+            ConfigError(format!(
+                "crawler_ranges: '{}' was refused ({e:?}); download the operator's published JSON file again",
+                f.file
+            ))
+        })?;
+        match out.iter_mut().find(|(i, _)| *i == idx) {
+            Some((_, set)) => set.extend(list.set),
+            None => out.push((idx, list.set)),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -359,6 +483,34 @@ mod tests {
     }
 
     #[test]
+    fn crawler_range_files_are_checked_and_merged() {
+        let dir = std::env::temp_dir().join(format!("clodfa-cfg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, broad) = (dir.join("a.json"), dir.join("b.json"), dir.join("c.json"));
+        std::fs::write(&a, r#"{"prefixes":[{"ipv4Prefix":"66.249.64.0/27"}]}"#).unwrap();
+        std::fs::write(&b, r#"{"prefixes":[{"ipv6Prefix":"2001:4860:4801::/48"}]}"#).unwrap();
+        std::fs::write(&broad, r#"{"prefixes":[{"ipv4Prefix":"0.0.0.0/0"}]}"#).unwrap();
+        let yaml = format!(
+            "upstream: http://a:1\ncrawler_ranges:\n  - {{operator: google, file: {}}}\n  - {{operator: Google, file: {}}}\n",
+            a.display(),
+            b.display()
+        );
+        let s = FileConfig::from_yaml(&yaml).unwrap().validate().unwrap();
+        assert_eq!(s.crawler_ranges.len(), 1, "one operator");
+        assert_eq!(s.crawler_ranges[0].1.len(), 2, "both files merged");
+        assert!(s.crawler_ranges[0].1.contains(ip("66.249.64.5")));
+        let yaml = format!(
+            "upstream: http://a:1\ncrawler_ranges: [{{operator: google, file: {}}}]",
+            broad.display()
+        );
+        let e = FileConfig::from_yaml(&yaml)
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(e.0.contains("was refused"), "{e}");
+    }
+
+    #[test]
     fn plain_language_errors() {
         let e = FileConfig::from_yaml("upstreem: http://x\n").unwrap_err();
         assert!(e.0.contains("upstreem"), "{e}");
@@ -376,6 +528,15 @@ mod tests {
             ("upstream: http://a:1\ndifficulty: 99", "out of range"),
             ("upstream: http://a:1\nblock_mode: nuke", "unknown"),
             ("upstream: http://a:1\ntrusted_proxies: [nope]", "not an IP"),
+            (
+                "upstream: http://a:1\ncrawler_ranges: [{operator: altavista, file: x}]",
+                "unknown operator",
+            ),
+            (
+                "upstream: http://a:1\ncrawler_ranges: [{operator: google, file: /nonexistent/g.json}]",
+                "could not read",
+            ),
+            ("upstream: http://a:1\nmax_connections_per_client: 0", "at least 1"),
         ];
         for (yaml, want) in cases {
             let e = FileConfig::from_yaml(yaml)

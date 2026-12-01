@@ -20,5 +20,27 @@ max_header_bytes: 16384
 max_verify_body_bytes: 1024
 body_read_timeout_s: 10
 upstream_timeout_s: 30
-max_connections: 10000
+max_connections: 10000          # all connections, trusted proxies included
 max_tracked: 500000
+
+# Per client address (IPv6 grouped by /64), trusted proxies exempt. Never tightened under load:
+# one address can be a whole carrier NAT or office.
+max_connections_per_client: 100
+new_connections_per_s: 20       # burst = 3x
+
+# Slowloris: after the first byte, a request must keep coming at this speed.
+min_data_rate_bytes_per_s: 500
+header_max_s: 30                # hard limit for one request's headers (also the idle keep-alive limit)
+body_max_s: 300                 # hard limit for one request body
+
+# Keep bans, trust and the secret across restarts (recommended). Empty = nothing kept.
+state_dir: ""                   # e.g. /var/lib/clodfa
+save_interval_s: 60
+
+# Search-engine crawlers are never challenged once verified (reverse DNS + forward confirm,
+# or the operators' published IP ranges). Range files: download them yourself, e.g. Google's
+# https://developers.google.com/static/crawling/ipranges/common-crawlers.json
+crawler_dns: true
+crawler_ranges: []
+#  - {operator: google, file: /etc/clodfa/google-common-crawlers.json}
+#  - {operator: bing, file: /etc/clodfa/bingbot.json}

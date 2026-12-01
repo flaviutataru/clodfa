@@ -1,7 +1,11 @@
 //! The shield decision pipeline, cheapest checks first (early exit):
 //!
 //! 1. invalid address        -> Block
-//! 2. banned                 -> Block
+//! 2. banned                 -> Block; then search-engine crawlers (`Request::crawler`, set
+//!    by the caller from `crawler.rs`): Verified -> own rate bucket (4x the client rate),
+//!    then Scrub; no challenge, no group limits, no strike or ban, never earns trust.
+//!    Pending (claim being checked) -> an unverified non-browser on the new-client budget and
+//!    the normal per-client and group limits, but no strike, ban or challenge while pending.
 //! 3. rate limit per client (/64 or IPv4 address; higher for higher trust, never unlimited)
 //!    -> Block + strike (one per burst)
 //! 4. rate limits per group (IPv6 /56 and /48, optionally IPv4 /24; High trust skips these and
@@ -219,6 +223,18 @@ impl Default for ShieldConfig {
     }
 }
 
+/// What the caller knows about a crawler claim (see `crawler::Status::crawler_status`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CrawlerStatus {
+    /// Not a crawler claim, or a failed one (impostor): the normal path.
+    #[default]
+    None,
+    /// The User-Agent claims a known crawler; verification is still running.
+    Pending,
+    /// Proven by published ranges or reverse DNS + forward confirm.
+    Verified,
+}
+
 /// One incoming request, as seen by the shield.
 #[derive(Debug, Default, Clone)]
 pub struct Request<'a> {
@@ -227,7 +243,12 @@ pub struct Request<'a> {
     pub challenge_token: &'a str,
     pub nonce: &'a str,
     pub pass_cookie: &'a str,
+    pub crawler: CrawlerStatus,
 }
+
+/// Verified crawlers get their own bucket at this multiple of the per-client rate and burst.
+pub const CRAWLER_RATE_MULTIPLIER: f64 = 4.0;
+const MAX_TRACKED_CRAWLERS: usize = 10_000;
 
 struct Strikes {
     count: u32,
@@ -246,6 +267,7 @@ pub struct Shield<C: Clock> {
     v6_levels: Vec<(u8, RateLimiter<u64>)>,
     v4_levels: Vec<(u8, RateLimiter<u64>)>,
     new_budget: Option<TokenBucket>,
+    crawler_limiter: RateLimiter,
     pub stats: ShieldStats,
 }
 
@@ -288,6 +310,11 @@ impl<C: Clock> Shield<C> {
             v6_levels,
             v4_levels,
             new_budget,
+            crawler_limiter: RateLimiter::new(
+                cfg.rate_per_s * CRAWLER_RATE_MULTIPLIER,
+                cfg.burst * CRAWLER_RATE_MULTIPLIER,
+                MAX_TRACKED_CRAWLERS.min(cfg.max_tracked.max(1)),
+            ),
             stats: ShieldStats::default(),
             trust: TrustStore::new(TrustConfig {
                 max_records: cfg.max_tracked,
@@ -336,6 +363,30 @@ impl<C: Clock> Shield<C> {
             Standing::Banned => return self.block("banned"),
             Standing::Trusted(l) => l,
         };
+
+        match req.crawler {
+            CrawlerStatus::Verified => {
+                // No strike: a real crawler is never banned by mistake; it is only slowed.
+                if !self.crawler_limiter.allow(key, now, 1.0) {
+                    return self.block("verified crawler rate limited");
+                }
+                return Decision::new(Action::Scrub, "verified crawler");
+            }
+            CrawlerStatus::Pending => {
+                if !self.limiter.allow(key, now, 1.0) {
+                    return self.block("rate limited (crawler claim pending)");
+                }
+                if !self.groups_allow(key, now, 1.0) {
+                    self.stats.group_limited += 1;
+                    return self.block("group rate limited");
+                }
+                if !self.new_client_allowed(now) {
+                    return self.block("too many new clients");
+                }
+                return Decision::new(Action::Scrub, "crawler claim pending");
+            }
+            CrawlerStatus::None => {}
+        }
 
         let multiplier = match level {
             Level::High => 4.0,

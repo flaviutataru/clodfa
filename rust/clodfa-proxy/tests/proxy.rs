@@ -43,7 +43,9 @@ async fn start(upstream: SocketAddr, yaml: &str) -> SocketAddr {
     let mut f = FileConfig::from_yaml(yaml).unwrap();
     f.listen = "127.0.0.1:0".into();
     f.upstream = format!("http://{upstream}");
-    let server = Server::bind(f.validate().unwrap()).await.unwrap();
+    let server = Server::bind_with_resolver(f.validate().unwrap(), None)
+        .await
+        .unwrap();
     let addr = server.local_addr().unwrap();
     tokio::spawn(server.run(std::future::pending()));
     addr

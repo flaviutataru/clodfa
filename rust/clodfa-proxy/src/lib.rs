@@ -1,6 +1,9 @@
 //! Clodfa proxy: an HTTP/1.1 front for the shield.
 //!
-//! Every request goes through [`clodfa_shield::Shield::decide`], then:
+//! Every connection first passes the [`ConnectionGuard`] (per-address caps; trusted proxies
+//! exempt) and a minimum-data-rate check ([`io`]). Every request is then classified for
+//! search-engine crawlers ([`dns`], no I/O on the request path) and goes through
+//! [`clodfa_shield::Shield::decide`]:
 //! - `Direct` / `Scrub` → forwarded to the upstream (header hygiene in [`client`]; nothing cached);
 //! - `Challenge` → a small page whose script solves the proof of work, posts it to
 //!   `/__clodfa/verify` (which sets the pass cookie) and reloads;
@@ -8,31 +11,41 @@
 //! - `Drop` → the connection is closed without a response.
 //!
 //! The proxy only passes, blocks or challenges. It never sends anything to an address other
-//! than the connection it is answering, and it never caches.
+//! than the connection it is answering (DNS queries for crawler checks go to the configured
+//! resolvers, never to the client), and it never caches.
 
 pub mod client;
 pub mod config;
+pub mod dns;
+pub mod io;
 pub mod page;
 
 use bytes::Bytes;
 use clodfa_shield::clock::MonotonicClock;
-use clodfa_shield::{Action, Decision, Request as ShieldRequest, Shield};
-use config::Settings;
+use clodfa_shield::conn::{Admit, ConnLimits, ConnectionGuard};
+use clodfa_shield::crawler::{
+    CrawlerConfig, CrawlerProfile, CrawlerVerifier, PendingBudget, RangeList,
+};
+use clodfa_shield::{persist, secret, Action, CrawlerStatus, Decision, Request as ShieldRequest};
+use clodfa_shield::{RestoreReport, Shield};
+use config::{canonical, Settings};
 use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
-use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::header::{HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, USER_AGENT};
 use hyper::{Method, Request, Response, StatusCode, Uri};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::graceful::GracefulShutdown;
+use io::{now_ms, BudgetedIo, Phase, PhaseReset, TimedBody};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 pub type Body = BoxBody<Bytes, hyper::Error>;
 
@@ -49,18 +62,46 @@ impl std::fmt::Display for DropConnection {
 
 impl std::error::Error for DropConnection {}
 
+/// Pending crawler claims share this budget (per second, burst); beyond it they take the
+/// normal path, so a flood of fake "Googlebot" requests gets no exemption.
+const PENDING_CLAIM_RATE: f64 = 20.0;
+const PENDING_CLAIM_BURST: f64 = 100.0;
+
+const SECRET_FILE: &str = "secret";
+const STATE_FILE: &str = "shield.state";
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn wall_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct Crawlers {
+    verifier: Arc<Mutex<CrawlerVerifier>>,
+    pending: Mutex<PendingBudget>,
+    wake: Arc<Notify>,
+    dns: bool,
+}
+
 /// Shared state for all connections.
 ///
 /// The shield sits behind one `std::sync::Mutex`. `decide` is a few hash-map lookups with no I/O
-/// and no `.await`, so the lock is held for about a microsecond and never across a suspension
-/// point; a blocking mutex is the right tool (an async mutex would only add overhead). Sharding
-/// by client-key hash would remove the contention, but today each `Shield` owns its own trust
-/// circuit breaker (a global baseline) and random secret, so shards would change behaviour; it
-/// becomes worthwhile once the breaker is shared and the secret is persistent (task T2).
+/// and no `.await`, so the lock is held for microseconds and never across a suspension point;
+/// a blocking mutex is the right tool. State snapshots copy the tables under the lock and write
+/// the file outside it. Sharding by client-key hash would remove contention but would split the
+/// trust breaker's global baseline; measure first.
 pub struct Proxy {
     cfg: Settings,
     shield: Mutex<Shield<MonotonicClock>>,
-    upstream: Client<HttpConnector, Incoming>,
+    upstream: Client<HttpConnector, TimedBody>,
+    crawlers: Crawlers,
+    guard: Mutex<ConnectionGuard>,
+    state_file: Option<PathBuf>,
 }
 
 fn full(body: impl Into<Bytes>) -> Body {
@@ -104,8 +145,79 @@ pub fn tiny_503_response() -> Response<Body> {
     r
 }
 
+/// Create the state folder (0700 on Unix) if missing.
+fn ensure_dir(dir: &std::path::Path) -> Result<(), String> {
+    let mut b = std::fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir).map_err(|e| {
+        format!(
+            "could not create the state folder {}: {e}. Create it and make it writable by the user running Clodfa, or change state_dir.",
+            dir.display()
+        )
+    })
+}
+
 impl Proxy {
-    pub fn new(cfg: Settings) -> Self {
+    /// Build the proxy: load (or create) the secret and the saved shield state when
+    /// `state_dir` is set. Errors are plain sentences meant for the operator.
+    pub fn new(cfg: Settings) -> Result<Self, String> {
+        let mut shield_cfg = cfg.shield.clone();
+        let mut state_file = None;
+        let mut restore = None;
+        if let Some(dir) = &cfg.state_dir {
+            ensure_dir(dir)?;
+            // TODO(VERDICT item 1): pass and challenge expiry must be wall-clock based before
+            // a persistent secret is safe across restarts; landing on a parallel branch.
+            let s = secret::load_or_create(&dir.join(SECRET_FILE)).map_err(|e| e.to_string())?;
+            shield_cfg.secret = Some(s);
+            state_file = Some(dir.join(STATE_FILE));
+        } else {
+            eprintln!(
+                "clodfa-proxy: note: state_dir is not set, so bans and trust are forgotten on restart and every visitor gets a new challenge. Set state_dir (e.g. /var/lib/clodfa) to keep them."
+            );
+        }
+        let mut shield = Shield::try_new(shield_cfg, MonotonicClock::new())
+            .map_err(|e| format!("shield settings: {e}"))?;
+        if let Some(path) = &state_file {
+            restore = Some(shield.load_state(path));
+        }
+        match restore {
+            Some(RestoreReport::Restored { trust_records }) => {
+                eprintln!("clodfa-proxy: restored shield state ({trust_records} clients)")
+            }
+            Some(RestoreReport::Fresh { warning }) => {
+                eprintln!("clodfa-proxy: warning: saved shield state not used: {warning}")
+            }
+            Some(RestoreReport::NoFile) | None => {}
+        }
+
+        let mut verifier =
+            CrawlerVerifier::new(CrawlerConfig::default(), CrawlerProfile::defaults());
+        for (idx, set) in &cfg.crawler_ranges {
+            verifier.set_ranges(
+                *idx,
+                RangeList {
+                    creation_time: None,
+                    set: set.clone(),
+                },
+            );
+        }
+
+        let guard = ConnectionGuard::new(ConnLimits {
+            max_total: cfg.max_connections,
+            max_per_client: cfg.max_connections_per_client,
+            // Never tightened under pressure: one address can be a whole carrier NAT.
+            pressure_per_client: cfg.max_connections_per_client,
+            new_conn_rate_per_s: cfg.new_connections_per_s,
+            new_conn_burst: cfg.new_connections_per_s * 3.0,
+            ..ConnLimits::default()
+        });
+
         let mut connector = HttpConnector::new();
         connector.set_nodelay(true);
         connector.set_connect_timeout(Some(Duration::from_secs(5)));
@@ -114,34 +226,63 @@ impl Proxy {
             .pool_idle_timeout(Duration::from_secs(60))
             .pool_timer(TokioTimer::new())
             .build(connector);
-        Self {
-            shield: Mutex::new(Shield::new(cfg.shield.clone(), MonotonicClock::new())),
+        Ok(Self {
+            shield: Mutex::new(shield),
+            crawlers: Crawlers {
+                verifier: Arc::new(Mutex::new(verifier)),
+                pending: Mutex::new(PendingBudget::new(PENDING_CLAIM_RATE, PENDING_CLAIM_BURST)),
+                wake: Arc::new(Notify::new()),
+                dns: cfg.crawler_dns,
+            },
+            guard: Mutex::new(guard),
+            state_file,
             cfg,
             upstream,
-        }
+        })
     }
 
     pub fn settings(&self) -> &Settings {
         &self.cfg
     }
 
-    fn decide(
-        &self,
-        addr: &str,
-        is_browser: bool,
-        token: &str,
-        nonce: &str,
-        pass: &str,
-    ) -> Decision {
-        let req = ShieldRequest {
-            addr,
-            is_browser,
-            challenge_token: token,
-            nonce,
-            pass_cookie: pass,
+    /// Save the shield state: copy under the lock, write the file outside it (blocking I/O on
+    /// a blocking thread). No-op without `state_dir`.
+    pub async fn save_state(&self) {
+        let Some(path) = self.state_file.clone() else {
+            return;
         };
-        let mut shield = self.shield.lock().unwrap_or_else(|p| p.into_inner());
-        shield.decide(&req)
+        let snap = lock(&self.shield).export_state(wall_ms());
+        let res = tokio::task::spawn_blocking(move || persist::write_atomic(&path, &snap)).await;
+        match res {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => eprintln!("clodfa-proxy: warning: could not save shield state: {e}"),
+            Err(e) => eprintln!("clodfa-proxy: warning: state save task failed: {e}"),
+        }
+    }
+
+    /// Crawler status for the shield. Request path: cache lookups only.
+    fn crawler_status(&self, ip: Option<IpAddr>, user_agent: &str) -> CrawlerStatus {
+        let Some(ip) = ip else {
+            return CrawlerStatus::None;
+        };
+        let now = now_ms();
+        let status = lock(&self.crawlers.verifier).classify(ip, user_agent, now);
+        match status.crawler_status() {
+            CrawlerStatus::Pending if !self.crawlers.dns => CrawlerStatus::None,
+            CrawlerStatus::Pending => {
+                self.crawlers.wake.notify_one();
+                if lock(&self.crawlers.pending).allow(now) {
+                    CrawlerStatus::Pending
+                } else {
+                    CrawlerStatus::None
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn decide(&self, req: &ShieldRequest) -> Decision {
+        lock(&self.shield).decide(req)
     }
 
     fn pass_cookie_header(&self, token: &str, tls: bool) -> HeaderValue {
@@ -176,6 +317,14 @@ impl Proxy {
         r
     }
 
+    fn body_policy(&self) -> clodfa_shield::conn::ReadPolicy {
+        io::header_policy(
+            self.cfg.body_read_timeout,
+            self.cfg.body_max,
+            self.cfg.min_data_rate_bytes_per_s,
+        )
+    }
+
     /// Handle one request. `Err(DropConnection)` closes the connection silently.
     pub async fn handle(
         &self,
@@ -183,9 +332,8 @@ impl Proxy {
         peer: SocketAddr,
     ) -> Result<Response<Body>, DropConnection> {
         let peer_ip: IpAddr = peer.ip();
-        let addr = client::client_ip(peer_ip, req.headers(), &self.cfg)
-            .map(|ip| ip.to_string())
-            .unwrap_or_default(); // "" -> the shield blocks: invalid client address
+        let ip = client::client_ip(peer_ip, req.headers(), &self.cfg);
+        let addr = ip.map(|ip| ip.to_string()).unwrap_or_default(); // "" -> invalid -> blocked
         let tls = client::is_tls(peer_ip, req.headers(), &self.cfg);
         let pass = client::pass_cookie(req.headers());
 
@@ -193,10 +341,22 @@ impl Proxy {
             return self.verify(req, &addr, &pass, tls).await;
         }
 
+        let ua = req
+            .headers()
+            .get(USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let crawler = self.crawler_status(ip, ua);
         let browser = client::is_browser(req.method(), req.headers());
-        let d = self.decide(&addr, browser, "", "", &pass);
+        let d = self.decide(&ShieldRequest {
+            addr: &addr,
+            is_browser: browser,
+            pass_cookie: &pass,
+            crawler,
+            ..Default::default()
+        });
         match d.action {
-            Action::Direct | Action::Scrub => Ok(self.forward(req, peer_ip, tls, d.action).await),
+            Action::Direct | Action::Scrub => Ok(self.forward(req, peer_ip, tls, &d).await),
             Action::Challenge => Ok(self.challenge(&d)),
             Action::Tiny503 => Ok(tiny_503_response()),
             Action::Drop => Err(DropConnection),
@@ -232,9 +392,10 @@ impl Proxy {
         if declared.is_some_and(|n| n > limit as u64) {
             return Ok(too_large());
         }
+        let body = TimedBody::new(req.into_body(), self.body_policy());
         let read = tokio::time::timeout(
             self.cfg.body_read_timeout,
-            Limited::new(req.into_body(), limit).collect(),
+            Limited::new(body, limit).collect(),
         )
         .await;
         let body = match read {
@@ -244,7 +405,14 @@ impl Proxy {
         };
         let (token, nonce) = client::verify_form(&body);
         // Always the browser path: the verify call comes from the challenge page's script.
-        let d = self.decide(addr, true, &token, &nonce, pass);
+        let d = self.decide(&ShieldRequest {
+            addr,
+            is_browser: true,
+            challenge_token: &token,
+            nonce: &nonce,
+            pass_cookie: pass,
+            ..Default::default()
+        });
         match d.action {
             Action::Direct | Action::Scrub => {
                 let mut r = small(StatusCode::NO_CONTENT, "text/plain", "");
@@ -271,7 +439,7 @@ impl Proxy {
         req: Request<Incoming>,
         peer: IpAddr,
         tls: bool,
-        action: Action,
+        d: &Decision,
     ) -> Response<Body> {
         let (mut parts, body) = req.into_parts();
         let path = parts
@@ -289,12 +457,16 @@ impl Proxy {
         };
         parts.uri = uri;
         parts.version = hyper::Version::HTTP_11;
-        let label = if action == Action::Direct {
+        let label = if d.action == Action::Direct {
             "direct"
         } else {
             "scrub"
         };
         client::upstream_headers(&mut parts.headers, peer, tls, label, &self.cfg);
+        parts
+            .headers
+            .insert("x-clodfa-reason", HeaderValue::from_static(d.reason));
+        let body = TimedBody::new(body, self.body_policy());
         let fut = self.upstream.request(Request::from_parts(parts, body));
         match tokio::time::timeout(self.cfg.upstream_timeout, fut).await {
             Ok(Ok(resp)) => {
@@ -316,18 +488,78 @@ impl Proxy {
     }
 }
 
+/// Releases a connection-guard slot when the connection task ends, however it ends.
+struct GuardSlot {
+    proxy: Arc<Proxy>,
+    ip: IpAddr,
+}
+
+impl Drop for GuardSlot {
+    fn drop(&mut self) {
+        lock(&self.proxy.guard).release(self.ip);
+    }
+}
+
+/// Resolves on Ctrl-C or SIGTERM (what systemd and Docker send to stop a service).
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 /// A bound listener plus the shared proxy state.
 pub struct Server {
     listener: TcpListener,
     proxy: Arc<Proxy>,
+    resolver: Option<Arc<dyn dns::AsyncResolver>>,
 }
 
 impl Server {
-    pub async fn bind(cfg: Settings) -> std::io::Result<Self> {
-        let listener = TcpListener::bind(cfg.listen).await?;
+    /// Bind with the system DNS resolver for crawler checks.
+    pub async fn bind(cfg: Settings) -> Result<Self, String> {
+        let resolver: Option<Arc<dyn dns::AsyncResolver>> = if cfg.crawler_dns {
+            Some(Arc::new(dns::SystemResolver::new()?))
+        } else {
+            None
+        };
+        Self::bind_with_resolver(cfg, resolver).await
+    }
+
+    /// Bind with a given resolver (tests use a fake one).
+    pub async fn bind_with_resolver(
+        cfg: Settings,
+        resolver: Option<Arc<dyn dns::AsyncResolver>>,
+    ) -> Result<Self, String> {
+        let mut cfg = cfg;
+        // Without a resolver, claims could never be checked: never treat them as pending.
+        cfg.crawler_dns &= resolver.is_some();
+        let listen = cfg.listen;
+        let proxy = Arc::new(Proxy::new(cfg)?);
+        let listener = TcpListener::bind(listen).await.map_err(|e| {
+            format!(
+                "could not listen on {listen}: {e}. Is another program using this port, or does it need root (ports below 1024)?"
+            )
+        })?;
         Ok(Self {
             listener,
-            proxy: Arc::new(Proxy::new(cfg)),
+            proxy,
+            resolver,
         })
     }
 
@@ -335,26 +567,56 @@ impl Server {
         self.listener.local_addr()
     }
 
-    /// Serve until `shutdown` resolves, then stop accepting and give open connections up to
-    /// ten seconds to finish.
+    pub fn proxy(&self) -> Arc<Proxy> {
+        self.proxy.clone()
+    }
+
+    /// Serve until `shutdown` resolves, then stop accepting, give open connections up to ten
+    /// seconds to finish, and save the shield state.
     pub async fn run(self, shutdown: impl Future<Output = ()>) {
-        let cfg = &self.proxy.cfg;
+        let proxy = self.proxy.clone();
+        let cfg = &proxy.cfg;
         let mut http = hyper::server::conn::http1::Builder::new();
+        // hyper's timer is the hard ceiling (also bounds idle keep-alive before the next
+        // request); the min-data-rate budget in `io` is the finer check.
         http.timer(TokioTimer::new())
-            .header_read_timeout(cfg.header_read_timeout)
+            .header_read_timeout(cfg.header_max)
             .max_header_size(cfg.max_header_bytes)
             .max_headers(100)
             .title_case_headers(true)
             .auto_date_header(false);
-        // TODO(T2): once `Shield::save_state` / `load_state` land (branch shield-state), call
-        // `load_state` in `Proxy::new`, spawn a task here that calls `save_state` periodically
-        // (e.g. every 60 s, taking the shield lock only for the snapshot and writing the file
-        // outside the lock), and call it once more after the drain below.
+        let header_policy = io::header_policy(
+            cfg.header_read_timeout,
+            cfg.header_max,
+            cfg.min_data_rate_bytes_per_s,
+        );
+
+        let mut background = Vec::new();
+        if let (true, Some(r)) = (cfg.crawler_dns, self.resolver.clone()) {
+            background.push(tokio::spawn(dns::worker(
+                proxy.crawlers.verifier.clone(),
+                r,
+                proxy.crawlers.wake.clone(),
+            )));
+        }
+        if proxy.state_file.is_some() {
+            let p = proxy.clone();
+            let every = cfg.save_interval;
+            background.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.tick().await; // the first tick fires at once
+                loop {
+                    tick.tick().await;
+                    p.save_state().await;
+                }
+            }));
+        }
+
+        // Hard global cap (trusted proxies included); the guard adds per-address caps.
         let limit = Arc::new(Semaphore::new(cfg.max_connections));
         let graceful = GracefulShutdown::new();
         tokio::pin!(shutdown);
         loop {
-            // At the connection cap we stop accepting; new connections wait in the kernel backlog.
             let Ok(permit) = limit.clone().acquire_owned().await else {
                 break;
             };
@@ -369,20 +631,53 @@ impl Server {
                 },
                 _ = &mut shutdown => break,
             };
+            // Connection caps use the socket peer, never X-Forwarded-For. Trusted proxies
+            // carry many visitors on few connections, so they are exempt.
+            let ip = canonical(peer.ip());
+            let slot = if cfg.is_trusted_proxy(ip) {
+                None
+            } else {
+                let mut g = lock(&proxy.guard);
+                match g.admit(ip, now_ms()) {
+                    Admit::Accept => {
+                        g.handshake_done(ip); // no TLS yet: nothing to wait for
+                        Some(GuardSlot {
+                            proxy: proxy.clone(),
+                            ip,
+                        })
+                    }
+                    _ => {
+                        drop(g);
+                        drop(stream); // close without reading anything
+                        continue;
+                    }
+                }
+            };
             let _ = stream.set_nodelay(true);
-            let proxy = self.proxy.clone();
+            let phase = Phase::default();
+            let sock = BudgetedIo::new(stream, phase.clone(), header_policy);
+            let p = proxy.clone();
             let svc = hyper::service::service_fn(move |req| {
-                let proxy = proxy.clone();
-                async move { proxy.handle(req, peer).await }
+                let p = p.clone();
+                let phase = phase.clone();
+                async move {
+                    phase.serving();
+                    let resp = p.handle(req, peer).await?;
+                    Ok::<_, DropConnection>(resp.map(|b| PhaseReset::new(b, phase).boxed()))
+                }
             });
-            let conn = graceful.watch(http.serve_connection(TokioIo::new(stream), svc));
+            let conn = graceful.watch(http.serve_connection(TokioIo::new(sock), svc));
             tokio::spawn(async move {
                 let _ = conn.await;
+                drop(slot);
                 drop(permit);
             });
         }
         drop(self.listener);
         let _ = tokio::time::timeout(Duration::from_secs(10), graceful.shutdown()).await;
-        // TODO(T2): final `save_state` here, so a restart or upgrade keeps bans and trust.
+        for t in background {
+            t.abort();
+        }
+        proxy.save_state().await;
     }
 }

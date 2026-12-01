@@ -9,7 +9,11 @@
 //!
 //! Rules enforced here (docs/HANDOFF.md section 4 and docs/EDGE_DEFENSES.md):
 //! - Verification never blocks the request path: [`CrawlerVerifier::classify`] only reads caches
-//!   and queues work; a worker calls [`CrawlerVerifier::verify`] with a real resolver.
+//!   and queues work. A worker drains the queue with [`CrawlerVerifier::next_pending`] and either
+//!   calls [`CrawlerVerifier::verify`] with a blocking [`Resolver`], or drives the same logic
+//!   step by step with an async resolver and no lock held during DNS:
+//!   [`CrawlerVerifier::rdns_candidates`] → forward lookups → [`conclude`] →
+//!   [`CrawlerVerifier::record`].
 //! - A *pending* claimant is never struck or banned, but it is not free either: it shares one
 //!   small global budget ([`PendingBudget`]) so a flood of fake "Googlebot" requests cannot
 //!   skate through.
@@ -195,6 +199,12 @@ impl CidrSet {
         Ok(())
     }
 
+    /// Add every prefix of `other` (several published files for one operator).
+    pub fn extend(&mut self, other: CidrSet) {
+        self.v4.extend(other.v4);
+        self.v6.extend(other.v6);
+    }
+
     /// Linear scan: published lists hold a few hundred prefixes, and this runs only for clients
     /// that claim to be a crawler. Switch to a sorted/trie layout if a list ever exceeds ~5k.
     pub fn contains(&self, ip: IpAddr) -> bool {
@@ -314,7 +324,49 @@ pub enum Handling {
     PendingClaim,
 }
 
+/// Outcome of one reverse + forward DNS check, before caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verification {
+    /// Proven: index into the profiles.
+    Verified(usize),
+    /// A definite no (no PTR, wrong domain, forward mismatch).
+    Rejected,
+    /// DNS trouble: says nothing about the client; retry after `error_ttl_ms`.
+    Temporary,
+}
+
+/// Decide from the forward lookups of the candidate names (as returned by
+/// [`CrawlerVerifier::rdns_candidates`]): verified if any candidate resolves back to `ip`.
+pub fn conclude(ip: IpAddr, forward: &[(usize, Result<Vec<IpAddr>, DnsError>)]) -> Verification {
+    let ip = normalise(ip);
+    let mut temporary = false;
+    for (idx, res) in forward {
+        match res {
+            Ok(addrs) if addrs.iter().any(|a| normalise(*a) == ip) => {
+                return Verification::Verified(*idx)
+            }
+            Ok(_) | Err(DnsError::NotFound) => {}
+            Err(DnsError::Temporary) => temporary = true,
+        }
+    }
+    if temporary {
+        Verification::Temporary
+    } else {
+        Verification::Rejected
+    }
+}
+
 impl Status {
+    /// What the shield's `Request::crawler` should say. Impostors are ordinary clients.
+    pub fn crawler_status(self) -> crate::shield::CrawlerStatus {
+        use crate::shield::CrawlerStatus;
+        match self {
+            Status::Verified(_) => CrawlerStatus::Verified,
+            Status::Pending(_) => CrawlerStatus::Pending,
+            Status::NotClaimed | Status::Impostor(_) => CrawlerStatus::None,
+        }
+    }
+
     pub fn handling(self) -> Handling {
         match self {
             Status::Verified(_) => Handling::VerifiedCrawler,
@@ -440,14 +492,45 @@ impl CrawlerVerifier {
         self.pending.len()
     }
 
-    /// Worker side: reverse DNS + forward confirm, then cache the outcome.
+    /// Worker side (blocking resolver): reverse DNS + forward confirm, then cache the outcome.
     pub fn verify<R: Resolver>(&mut self, ip: IpAddr, resolver: &R, now_ms: u64) -> Status {
         let ip = normalise(ip);
-        let (what, ttl) = match self.dns_check(ip, resolver) {
-            Ok(Some(i)) => (Cached::Verified(i), self.cfg.positive_ttl_ms),
-            Ok(None) => (Cached::Rejected, self.cfg.negative_ttl_ms),
-            Err(DnsError::NotFound) => (Cached::Rejected, self.cfg.negative_ttl_ms),
-            Err(DnsError::Temporary) => (Cached::Error, self.cfg.error_ttl_ms),
+        let v = match resolver.reverse(ip) {
+            Err(DnsError::NotFound) => Verification::Rejected,
+            Err(DnsError::Temporary) => Verification::Temporary,
+            Ok(names) => {
+                let forward: Vec<_> = self
+                    .rdns_candidates(&names)
+                    .into_iter()
+                    .map(|(name, idx)| (idx, resolver.forward(&name)))
+                    .collect();
+                conclude(ip, &forward)
+            }
+        };
+        self.record(ip, v, now_ms)
+    }
+
+    /// Async step 2: the PTR names worth a forward lookup (official domain on a dot boundary,
+    /// normalised, at most `max_ptr_names` examined), with their profile index.
+    pub fn rdns_candidates(&self, ptr_names: &[String]) -> Vec<(String, usize)> {
+        ptr_names
+            .iter()
+            .take(self.cfg.max_ptr_names)
+            .filter_map(|raw| {
+                let name = raw.trim_end_matches('.').to_ascii_lowercase();
+                self.profile_for_host(&name).map(|i| (name, i))
+            })
+            .collect()
+    }
+
+    /// Async step 4: cache an outcome (from [`conclude`], or `Rejected`/`Temporary` when the
+    /// reverse lookup itself failed) and return the status the next request will see.
+    pub fn record(&mut self, ip: IpAddr, v: Verification, now_ms: u64) -> Status {
+        let ip = normalise(ip);
+        let (what, ttl) = match v {
+            Verification::Verified(i) => (Cached::Verified(i), self.cfg.positive_ttl_ms),
+            Verification::Rejected => (Cached::Rejected, self.cfg.negative_ttl_ms),
+            Verification::Temporary => (Cached::Error, self.cfg.error_ttl_ms),
         };
         self.cache.put(
             ip,
@@ -460,27 +543,6 @@ impl CrawlerVerifier {
             Cached::Verified(i) => Status::Verified(i),
             Cached::Rejected => Status::NotClaimed,
             Cached::Error => Status::NotClaimed,
-        }
-    }
-
-    fn dns_check<R: Resolver>(&self, ip: IpAddr, r: &R) -> Result<Option<usize>, DnsError> {
-        let names = r.reverse(ip)?;
-        let mut temporary = false;
-        for raw in names.iter().take(self.cfg.max_ptr_names) {
-            let name = raw.trim_end_matches('.').to_ascii_lowercase();
-            let Some(idx) = self.profile_for_host(&name) else {
-                continue;
-            };
-            match r.forward(&name) {
-                Ok(addrs) if addrs.iter().any(|a| normalise(*a) == ip) => return Ok(Some(idx)),
-                Ok(_) | Err(DnsError::NotFound) => {}
-                Err(DnsError::Temporary) => temporary = true,
-            }
-        }
-        if temporary {
-            Err(DnsError::Temporary)
-        } else {
-            Ok(None)
         }
     }
 

@@ -95,17 +95,15 @@ fn main() -> ExitCode {
         let server = match Server::bind(settings).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "clodfa-proxy: could not listen on {listen}: {e}. Is another program using this port, or does it need root (ports below 1024)?"
-                );
+                eprintln!("clodfa-proxy: cannot start: {e}");
                 return ExitCode::FAILURE;
             }
         };
         eprintln!("clodfa-proxy: listening on {listen}, protecting {upstream}");
         server
             .run(async {
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("clodfa-proxy: stopping (finishing open requests)");
+                clodfa_proxy::shutdown_signal().await;
+                eprintln!("clodfa-proxy: stopping (finishing open requests, then saving state)");
             })
             .await;
         ExitCode::SUCCESS

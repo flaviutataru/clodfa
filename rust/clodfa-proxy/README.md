@@ -3,10 +3,10 @@
 HTTP/1.1 reverse proxy that puts the Clodfa shield (`../clodfa-shield`) in front of any web server.
 
 ```text
-visitor ──► clodfa-proxy ──► Shield::decide ──► Direct / Scrub ──► your web server (upstream)
-                                      ├─ Challenge ─► small proof-of-work page ─► POST /__clodfa/verify ─► pass cookie
-                                      ├─ Tiny503   ─► exactly tiny_503() (503 + Retry-After, SEO-safe "busy")
-                                      └─ Drop      ─► connection closed, nothing sent
+visitor ──► ConnectionGuard ──► min data rate ──► crawler classify ──► Shield::decide ──► Direct / Scrub ──► your web server (upstream)
+                                                                                  ├─ Challenge ─► small proof-of-work page ─► POST /__clodfa/verify ─► pass cookie
+                                                                                  ├─ Tiny503   ─► exactly tiny_503() (503 + Retry-After, SEO-safe "busy")
+                                                                                  └─ Drop      ─► connection closed, nothing sent
 ```
 
 ## Run
@@ -19,11 +19,39 @@ cargo run -p clodfa-proxy -- -c clodfa-proxy/example.yaml --check   # validate c
 
 Flags (`--listen`, `--upstream`, `--trusted-proxy` (repeatable), `--difficulty`, `--rate`, `--burst`) override the
 YAML file. Every setting with its default and meaning is in [`example.yaml`](example.yaml). Errors are plain sentences
-(unknown setting names are reported with the list of valid ones). Ctrl-C stops accepting and lets open requests finish
-(up to 10 s).
+(unknown setting names are reported with the list of valid ones). Ctrl-C or SIGTERM (systemd, Docker) stops accepting,
+lets open requests finish (up to 10 s), then saves the shield state.
+
+**State** (`state_dir`, e.g. `/var/lib/clodfa`, created 0700): `secret` (HMAC key, 0600, created on first run, start-up
+refuses a group/world-readable or malformed one) and `shield.state` (bans, trust, breaker baseline). Loaded at start,
+saved every `save_interval_s` (60) and on shutdown; the tables are copied under the shield lock and written to disk
+outside it on a blocking thread. Without `state_dir` nothing is kept (a start-up note says so). **Do not deploy with a
+persistent secret until wall-clock token expiry lands** (review item R1): today a pass's expiry is measured in process
+uptime.
+
+## What happens to a connection
+
+1. **ConnectionGuard** (`clodfa_shield::conn`), keyed on the socket peer (never `X-Forwarded-For`; IPv6 by /64):
+   `max_connections_per_client` open connections (100) and `new_connections_per_s` (20, burst 3x). Never tightened
+   under load, because one address can be a whole carrier NAT or office. Trusted proxies are exempt (they carry many
+   visitors). Refused connections are closed unread. A global `max_connections` cap covers everyone.
+2. **Minimum data rate** (`conn::ReadBudget`): from the first byte of a request's headers, the deadline starts at
+   `header_read_timeout_s` and grows with every byte at `min_data_rate_bytes_per_s` (500), never past `header_max_s`
+   (30, also hyper's ceiling, which bounds idle keep-alive). Request bodies (proxied uploads and the verify endpoint)
+   get the same rule from `body_read_timeout_s` up to `body_max_s`. Too slow = connection closed.
 
 ## What happens to a request
 
+0. **Crawlers**: `CrawlerVerifier::classify` (cache lookups, no I/O) for the client address and User-Agent:
+   - in a published range file (`crawler_ranges`) or proven by reverse DNS + forward confirm → **Verified**: the shield
+     skips the challenge and group limits, applies its own crawler bucket (4x the client rate), never strikes, bans or
+     trusts it. Upstream sees `X-Clodfa-Reason: verified crawler`.
+   - claims a crawler (Googlebot, Bingbot, Applebot, YandexBot) but not checked yet → **Pending**: queued for a
+     background task that runs the DNS checks (hickory, system resolvers, 2 s per query, 8 at a time; the lock is
+     never held during DNS). While pending it is served like an unverified non-browser (normal limits, new-client
+     budget, no challenge, no strike or ban), within a shared pending budget (20/s, burst 100); beyond it, or with
+     `crawler_dns: false`, it takes the normal path.
+   - failed the check → an ordinary client (challenged like anyone else).
 1. **Client address**: the socket peer. `X-Forwarded-For` is read only when the peer is in `trusted_proxies`; the list
    is walked from the right, skipping trusted proxies, and the first untrusted address is the client. Entries a client
    wrote itself are never believed. IPv4-mapped IPv6 is treated as IPv4; the shield groups IPv6 by /64.
@@ -33,7 +61,7 @@ YAML file. Every setting with its default and meaning is in [`example.yaml`](exa
 3. **Decide** (`Shield::decide`), then:
    - `Direct`/`Scrub`: forwarded with hop-by-hop headers removed, inbound `X-Clodfa-*` removed, `X-Forwarded-For`
      rebuilt, `X-Forwarded-Proto` set, `X-Real-IP`/`Forwarded` dropped, the `clodfa_pass` cookie removed (other cookies
-     kept), `X-Clodfa-Action: direct|scrub` added, `Host` preserved. One pooled upstream client shared by all
+     kept), `X-Clodfa-Action: direct|scrub` and `X-Clodfa-Reason` (the shield's reason) added, `Host` preserved. One pooled upstream client shared by all
      connections. **Nothing is cached.**
    - `Challenge`: `503 + Retry-After: 5`, `no-store`, `noindex`, and a strict CSP allowing only the page's own script
      (by hash). The script (pure-JS SHA-256: `crypto.subtle` is missing on plain-HTTP sites) finds the nonce, posts
@@ -48,34 +76,40 @@ connection it is serving.
 
 ## Connection hygiene
 
-Header read timeout (slowloris), max header size (`431` beyond it), max 100 headers, verify body capped
+Max header size (`431` beyond it), max 100 headers, verify body capped
 (`413`) and time-limited, upstream timeout (`504`), upstream down (`502`, plain message), global connection cap
-(beyond it the proxy stops accepting and connections wait in the kernel backlog). hyper rejects conflicting
+(beyond it the proxy stops accepting and connections wait in the kernel backlog), plus the guard and minimum data rate
+above. hyper rejects conflicting
 `Content-Length` values; when `Transfer-Encoding` is present any `Content-Length` is dropped before forwarding and the
 upstream request is re-framed (no smuggling through a lying length).
 
 ## Concurrency
 
 Tokio multi-thread runtime (work stealing), one task per connection. The shield sits behind one `std::sync::Mutex`:
-`decide` does no I/O and never awaits, so the lock is held about a microsecond. Sharding by client-key hash is the
-next step once the trust circuit breaker is shared and the secret is persistent (T2); today each `Shield` owns both,
-so shards would change behaviour.
+`decide` does no I/O and never awaits, so the lock is held for microseconds (the costliest path, issuing a challenge,
+measured 3.8 µs by the red team). Challenge tokens are still minted inside `decide`: moving them out needs a change
+to the decision API that is better done together with the flood-mode work (R2/R6); measure under load first. Sharding
+by client-key hash would split the trust breaker's global baseline, so it waits for a measurement too. The crawler
+verifier and the connection guard have their own short locks.
 
 ## Tests
 
 ```bash
-cd rust && cargo test -p clodfa-proxy   # 12 unit + 10 end-to-end (dummy upstream, raw TCP)
+cd rust && cargo test -p clodfa-proxy   # 13 unit + 17 end-to-end (dummy upstream, raw TCP, fake DNS)
 ```
 
 End-to-end: browser challenged → solves (`challenge::solve`) → cookie → proxied; wrong answer and replay refused;
 non-browser scrubbed and header hygiene; flood gets the exact tiny 503; forged `X-Forwarded-For` ignored from
 untrusted peers and honoured from trusted ones; `Secure` cookie behind a TLS proxy; drop mode; verify endpoint limits; chunked body with a lying length;
-slowloris and oversized headers; upstream down. A unit test runs the page's JavaScript solver in Node (when installed)
+slowloris and oversized headers; upstream down. Wiring (`tests/wiring.rs`): Googlebot from a published range and from
+a reverse-DNS-verified address is proxied, not challenged; a fake Googlebot (PTR in Google's domain, forward lookup
+does not confirm) is challenged; secret and state survive a restart (a pass from the first process is accepted by the
+second; secret is 0600); per-address connection cap with trusted proxies exempt; header drip below the minimum rate
+cut long before hyper's ceiling; stalled upload cut. A unit test runs the page's JavaScript solver in Node (when installed)
 and checks it finds the same nonce as the Rust solver.
 
 ## Not yet (see docs/HANDOFF.md)
 
-TLS termination and HTTPS upstreams, HTTP/2, WebSocket/`Upgrade` (stripped today), persistent secret and state (T2:
-`save_state`/`load_state` hooks marked `TODO(T2)` in `Server::run`), per-IP connection caps, zero-downtime reload with
-listener hand-over, verified crawlers (T4: search engines currently receive the challenge on HTML pages), metrics and
-decision logs.
+TLS termination and HTTPS upstreams, HTTP/2 (`h2budget.rs` waits for it), WebSocket/`Upgrade` (stripped today),
+zero-downtime reload with listener hand-over, periodic refresh of crawler range files (loaded at start only; fetch
+them with a cron job and restart), metrics and decision logs, log-only mode for the new budgets (VERDICT item 8).
