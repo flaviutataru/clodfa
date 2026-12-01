@@ -24,6 +24,16 @@ pub struct BreakerConfig {
     /// The baseline can rise at most by this fraction over `growth_period_ms` (a day).
     pub daily_growth_cap: f64,
     pub growth_period_ms: u64,
+    /// Absolute ceiling: the baseline never exceeds this multiple of the lowest weekly
+    /// baseline of the last ~30 days. The daily cap alone compounds (+20% a day is about 285x
+    /// in a month); this anchors it to what the site looked like before any ramp began.
+    pub ceiling_factor: f64,
+    /// Length of one history sample, and how many are kept (5 x 7 days covers 30 days).
+    pub week_ms: u64,
+    pub history_weeks: usize,
+    /// Operator ceiling: the most trusted requests per second the site can ever see. The
+    /// baseline (requests per window) never exceeds `max_trusted_rps` x window. `None`: off.
+    pub max_trusted_rps: Option<f64>,
 }
 
 impl Default for BreakerConfig {
@@ -37,6 +47,10 @@ impl Default for BreakerConfig {
             window_growth_cap: 1.5,
             daily_growth_cap: 0.20,
             growth_period_ms: DAY,
+            ceiling_factor: 2.0,
+            week_ms: 7 * DAY,
+            history_weeks: 5,
+            max_trusted_rps: None,
         }
     }
 }
@@ -50,6 +64,10 @@ pub struct TrustBreaker {
     /// Baseline at the start of the current growth period, and when it started.
     period_start_ms: u64,
     period_baseline: Option<f64>,
+    /// Weekly baseline samples (oldest first) and uptime progress into the current week.
+    weekly: Vec<f64>,
+    week_progress_ms: u64,
+    last_close_ms: u64,
     open_until_ms: Option<u64>,
     pub trips: u64,
 }
@@ -64,6 +82,9 @@ impl TrustBreaker {
             baseline: None,
             period_start_ms: 0,
             period_baseline: None,
+            weekly: Vec::new(),
+            week_progress_ms: 0,
+            last_close_ms: 0,
             open_until_ms: None,
             trips: 0,
         }
@@ -115,10 +136,14 @@ impl TrustBreaker {
                         if let Some(p) = self.period_baseline {
                             v = v.min((p * (1.0 + self.cfg.daily_growth_cap)).max(b));
                         }
+                        if let Some(c) = self.ceiling() {
+                            v = v.min(c.max(b)); // never forced down, only stopped from rising
+                        }
                         v
                     }
                 };
                 self.baseline = Some(learned);
+                self.sample_week(now_ms, learned);
                 if self.period_baseline.is_none() {
                     self.period_baseline = self.baseline;
                 }
@@ -135,6 +160,63 @@ impl TrustBreaker {
         }
         self.window_start_ms = now_ms;
         self.count = 0;
+        self.last_close_ms = now_ms;
+    }
+
+    /// The absolute ceiling for the baseline, if there is any history to anchor it to.
+    pub fn ceiling(&self) -> Option<f64> {
+        let anchored = self
+            .weekly
+            .iter()
+            .copied()
+            .reduce(f64::min)
+            .map(|low| low * self.cfg.ceiling_factor);
+        let operator = self
+            .cfg
+            .max_trusted_rps
+            .map(|rps| rps * self.cfg.window_ms as f64 / 1000.0);
+        match (anchored, operator) {
+            (Some(a), Some(o)) => Some(a.min(o)),
+            (a, o) => a.or(o),
+        }
+    }
+
+    /// Record the weekly baseline sample (the first one immediately, then once per `week_ms`
+    /// of running time; downtime does not count, so restarts can only make the ceiling
+    /// stricter, never looser).
+    fn sample_week(&mut self, now_ms: u64, baseline: f64) {
+        if self.last_close_ms != 0 {
+            self.week_progress_ms += now_ms.saturating_sub(self.last_close_ms);
+        }
+        if self.weekly.is_empty() {
+            self.weekly.push(baseline);
+        } else if self.week_progress_ms >= self.cfg.week_ms {
+            self.week_progress_ms = 0;
+            self.weekly.push(baseline);
+            let keep = self.cfg.history_weeks.max(1);
+            if self.weekly.len() > keep {
+                self.weekly.drain(..self.weekly.len() - keep);
+            }
+        }
+    }
+
+    /// For the state snapshot: (progress into the current week in ms, weekly samples).
+    pub fn weekly(&self) -> (u64, Vec<f64>) {
+        (self.week_progress_ms, self.weekly.clone())
+    }
+
+    /// Restore the weekly history (sane numbers only).
+    pub fn set_weekly(&mut self, progress_ms: u64, samples: &[f64]) {
+        self.weekly = samples
+            .iter()
+            .copied()
+            .filter(|b| b.is_finite() && *b >= 0.0)
+            .collect();
+        let keep = self.cfg.history_weeks.max(1);
+        if self.weekly.len() > keep {
+            self.weekly.drain(..self.weekly.len() - keep);
+        }
+        self.week_progress_ms = progress_ms.min(self.cfg.week_ms);
     }
 
     pub fn is_closed(&self, _now_ms: u64) -> bool {

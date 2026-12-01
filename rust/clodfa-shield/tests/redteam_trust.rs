@@ -102,9 +102,10 @@ fn breaker_baseline_cannot_be_ramped_by_trusted_traffic() {
             t += MINUTE;
         }
         let calm = b.baseline().unwrap();
-        // Three days of a patient ramp. Before the growth caps, 4.9x ramped the baseline 1000x
-        // in about 6 hours; now at most +20% per growth period (a day); three days can touch four periods.
-        let minutes = 3 * 24 * 60;
+        // Thirty days of a patient ramp. Before the growth caps, 4.9x ramped the baseline
+        // 1000x in about 6 hours; with only the +20% a day cap it compounds to ~285x in 30
+        // days. The absolute ceiling (2x the lowest weekly baseline) holds it at 2x.
+        let minutes = 30 * 24 * 60;
         for _ in 0..minutes {
             let n = (b.baseline().unwrap() * factor) as u64;
             window(&mut b, t, n);
@@ -112,12 +113,12 @@ fn breaker_baseline_cannot_be_ramped_by_trusted_traffic() {
         }
         let grown = b.baseline().unwrap() / calm;
         println!(
-            "breaker alone, {label}: baseline {grown:.2}x calm after 3 days, trips = {}",
+            "breaker alone, {label}: baseline {grown:.2}x calm after 30 days, trips = {}",
             b.trips
         );
         assert!(
-            grown <= 1.2f64.powi(4) * 1.01,
-            "{label}: baseline grew {grown:.2}x in 3 days"
+            grown <= 2.0 * 1.01,
+            "{label}: baseline grew {grown:.2}x in 30 days"
         );
     }
 

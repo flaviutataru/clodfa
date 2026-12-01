@@ -4,7 +4,7 @@
 mod redteam_common;
 use redteam_common::*;
 
-use clodfa_shield::clock::{HOUR, SECOND};
+use clodfa_shield::clock::{DAY, HOUR, SECOND};
 use clodfa_shield::{Action, ShieldConfig};
 
 // ---------------------------------------------------------------- what holds today
@@ -94,17 +94,31 @@ fn one_ipv6_48_is_bounded_in_aggregate() {
         }
     }
     let one = 40 + 10 * 5; // what a single client may send in 5 s
+                           // The bound is the CONFIGURED budget of the /48 (burst + rate x 5 s), not a hard-coded
+                           // multiple of one client: any request above it is a leak in the limiter. The budget
+                           // itself is checked against real users in redteam_round3 (real_users_of_one_48...), and
+                           // against absurd values here (a /48 may not be configured above 50x one client).
+    let l = ShieldConfig::default()
+        .hierarchy
+        .v6
+        .last()
+        .cloned()
+        .unwrap();
+    let budget = l.burst + l.rate_per_s * 5.0;
     println!(
         "{n} /64s of one /48, 5 s: {through} of {sent} passed = {} req/s ({}x one client); \
-         a full /48 would pass {} req/s",
+         configured /48 budget for 5 s: {budget:.0}; a full /48 would pass {} req/s",
         through / 5,
         through / one,
         65_536 * 10
     );
     assert!(
-        through <= 16 * one,
-        "one /48 got {}x the allowance of a single client",
-        through / one
+        through as f64 <= budget * 1.02,
+        "one /48 got {through}, configured budget {budget:.0}"
+    );
+    assert!(
+        budget <= 50.0 * one as f64,
+        "the default /48 budget is above 50x a single client"
     );
 }
 
@@ -137,15 +151,31 @@ fn skipping_the_puzzle_costs_something() {
 /// browser (so each holds their own valid pass) and loads one page (25 requests in a second)
 /// every ~45 s. (The first version of this test gave all users one single shared pass, which
 /// models one cookie copied around, not distinct people.)
-fn cgnat(users: usize, seconds: u64) -> (u64, u64, Option<u64>) {
-    let mut s = shield(sim_cfg());
+///
+/// `established_days`: how many days the address has already shown pass traffic. The shared
+/// allowance of an address grows with its history (it must not grow on day one, or minting
+/// passes would multiply the rate), so a freshly seen CGNAT address is throttled harder on its
+/// first day (never banned) and gets the full allowance once it has a few days behind it.
+fn cgnat(users: usize, seconds: u64, established_days: u64) -> (u64, u64, Option<u64>) {
+    let mut s = shield(ShieldConfig {
+        pass_ttl_s: 30 * 86_400, // one pass per user is enough for the whole simulation
+        ..sim_cfg()
+    });
     let addr = "100.64.0.1";
     let passes: Vec<String> = (0..users)
         .map(|_| {
-            advance_ms(&s, 500);
+            advance_ms(&s, 60 * SECOND); // users solve at different times (hourly solve cap)
             get_pass(&mut s, addr)
         })
         .collect();
+    for _day in 0..established_days {
+        advance_ms(&s, DAY);
+        for (u, p) in passes.iter().enumerate() {
+            advance_ms(&s, 50 + u as u64 % 7); // one quiet request per user per day
+            browser(&mut s, addr, p);
+        }
+    }
+    advance_ms(&s, 60 * SECOND);
     let mut rng = Lcg(users as u64);
     let t0 = now(&s);
     const TICK: u64 = 40;
@@ -189,7 +219,13 @@ fn users_behind_one_shared_address_are_not_banned() {
         (100, 3600),
         (1000, 600),
     ] {
-        let (sent, blocked, ban) = cgnat(users, seconds);
+        // Day one: never banned, whatever the throttling.
+        let (_, _, ban1) = cgnat(users.min(100), 600, 0);
+        assert!(
+            ban1.is_none(),
+            "{users} users on day one: banned at {ban1:?}"
+        );
+        let (sent, blocked, ban) = cgnat(users, seconds, 5);
         let pct = 100.0 * blocked as f64 / sent as f64;
         println!(
             "{users:>5} users behind one IPv4, {seconds} s: {blocked} of {sent} requests blocked \

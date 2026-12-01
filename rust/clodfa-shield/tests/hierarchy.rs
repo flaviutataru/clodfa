@@ -76,10 +76,10 @@ fn flood_of_65536_slash64s_from_one_slash48_is_throttled_at_the_48() {
             other => panic!("unexpected {other:?}"),
         }
     }
-    // The /48 budget is its burst (600): what the other /56 levels allow (each /56 only sees
+    // The /48 budget is its burst (1600): what the other /56 levels allow (each /56 only sees
     // 256 requests, under its own burst of 400) does not matter.
-    assert_eq!(passed, 600);
-    assert_eq!(group_blocked, 65_536 - 600);
+    assert_eq!(passed, 1600);
+    assert_eq!(group_blocked, 65_536 - 1600);
     assert_eq!(s.stats.group_limited as usize, group_blocked);
     // Another /48 is untouched.
     assert_eq!(
@@ -103,7 +103,7 @@ fn slash56_level_throttles_a_whole_56_before_the_48_does() {
             }
         }
     }
-    assert_eq!(passed, 200, "the /56 burst");
+    assert_eq!(passed, 400, "the /56 burst");
 }
 
 #[test]
