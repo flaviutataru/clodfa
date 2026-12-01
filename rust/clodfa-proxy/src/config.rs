@@ -3,7 +3,7 @@
 //! Every error is a plain-language sentence that says what is wrong and how to fix it.
 
 use clodfa_shield::crawler::{load_ranges_json, CidrSet, CrawlerProfile, RangeLimits};
-use clodfa_shield::{FloodMode, ShieldConfig};
+use clodfa_shield::{FloodMode, NewClientBudget, ShieldConfig};
 use hyper::Uri;
 use serde::Deserialize;
 use std::fmt;
@@ -74,6 +74,27 @@ pub struct FileConfig {
     /// `shed` (default: everyone new gets the tiny 503) or `tiered` (browsers still get a
     /// challenge from a small reserved budget, bots get the 503).
     pub flood_mode: String,
+    /// Count what the group limits and new-client budgets would refuse, without refusing
+    /// (see the stats). Recommended for the first days on a new site.
+    pub log_only: bool,
+    /// Upload bandwidth (Mbit/s) you accept to spend on challenge pages during a flood. Sizes the
+    /// reserved challenge budget: challenges/s = mbit x 125,000 / bytes per challenge
+    /// (about 1 KB). 0 = keep the built-in reserve of 50/s. Required for `under_attack`.
+    pub challenge_bandwidth_mbit: f64,
+    /// `off` (default), `on` (every new browser gets a challenge, within the bandwidth-sized
+    /// reserve; visitors without JavaScript are not served), or `auto` (switches itself on when
+    /// many requests hit the empty new-client budget, off again after calm).
+    pub under_attack: String,
+    /// `auto`: share of requests hitting the empty new-client budget that counts as an attack.
+    pub under_attack_engage_ratio: f64,
+    /// `auto`: how long that share must last before switching on, in seconds.
+    pub under_attack_engage_s: u64,
+    /// `auto`: share below which it is calm again.
+    pub under_attack_release_ratio: f64,
+    /// `auto`: how long calm must last before switching off, in seconds.
+    pub under_attack_release_s: u64,
+    /// Local address for the plain-text stats page (e.g. 127.0.0.1:9090). Empty = off.
+    pub stats_listen: String,
 }
 
 /// One published range file for a crawler operator.
@@ -114,6 +135,14 @@ impl Default for FileConfig {
             crawler_dns: true,
             crawler_ranges: Vec::new(),
             flood_mode: "shed".into(),
+            log_only: false,
+            challenge_bandwidth_mbit: 0.0,
+            under_attack: "off".into(),
+            under_attack_engage_ratio: 0.2,
+            under_attack_engage_s: 120,
+            under_attack_release_ratio: 0.05,
+            under_attack_release_s: 600,
+            stats_listen: String::new(),
         }
     }
 }
@@ -220,6 +249,33 @@ pub struct Settings {
     pub crawler_dns: bool,
     /// Published ranges per crawler profile index (`CrawlerProfile::defaults()` order).
     pub crawler_ranges: Vec<(usize, CidrSet)>,
+    pub under_attack: UnderAttack,
+    /// The reserved challenge budget sized from `challenge_bandwidth_mbit` (None when 0).
+    pub bandwidth_reserve: Option<NewClientBudget>,
+    pub stats_listen: Option<SocketAddr>,
+}
+
+/// The "under attack" switch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum UnderAttack {
+    Off,
+    On,
+    Auto {
+        engage_ratio: f64,
+        engage_s: u64,
+        release_ratio: f64,
+        release_s: u64,
+    },
+}
+
+/// Challenges per second that `mbit` of upload pays for, at `bytes` per challenge on the wire:
+/// `mbit x 1,000,000 / 8 / bytes`. Burst = one second's worth.
+pub fn reserve_for_bandwidth(mbit: f64, bytes: usize) -> NewClientBudget {
+    let rate = (mbit * 1_000_000.0 / 8.0 / bytes.max(1) as f64).max(1.0);
+    NewClientBudget {
+        rate_per_s: rate,
+        burst: rate.max(1.0),
+    }
 }
 
 impl Settings {
@@ -387,6 +443,50 @@ impl FileConfig {
             d => Some(std::path::PathBuf::from(d)),
         };
         let crawler_ranges = load_crawler_ranges(&self.crawler_ranges)?;
+        if !(self.challenge_bandwidth_mbit.is_finite() && self.challenge_bandwidth_mbit >= 0.0) {
+            return err("challenge_bandwidth_mbit must be 0 (off) or a positive number of Mbit/s (example: 100)");
+        }
+        let bandwidth_reserve = (self.challenge_bandwidth_mbit > 0.0).then(|| {
+            reserve_for_bandwidth(self.challenge_bandwidth_mbit, crate::challenge_wire_bytes())
+        });
+        let ratio_ok = |r: f64| r.is_finite() && r > 0.0 && r < 1.0;
+        let under_attack = match self.under_attack.trim() {
+            "off" => UnderAttack::Off,
+            "on" => UnderAttack::On,
+            "auto" => {
+                if !ratio_ok(self.under_attack_engage_ratio)
+                    || !ratio_ok(self.under_attack_release_ratio)
+                    || self.under_attack_release_ratio >= self.under_attack_engage_ratio
+                {
+                    return err("under_attack_engage_ratio and under_attack_release_ratio must be between 0 and 1, release below engage (defaults 0.2 and 0.05)");
+                }
+                if self.under_attack_engage_s == 0 || self.under_attack_release_s == 0 {
+                    return err("under_attack_engage_s and under_attack_release_s must be at least 1 second");
+                }
+                UnderAttack::Auto {
+                    engage_ratio: self.under_attack_engage_ratio,
+                    engage_s: self.under_attack_engage_s,
+                    release_ratio: self.under_attack_release_ratio,
+                    release_s: self.under_attack_release_s,
+                }
+            }
+            other => {
+                return err(format!(
+                    "under_attack: '{other}' is unknown; use off (default), on or auto"
+                ))
+            }
+        };
+        if under_attack != UnderAttack::Off && bandwidth_reserve.is_none() {
+            return err("under_attack needs challenge_bandwidth_mbit: the upload bandwidth you accept to spend on challenge pages during an attack (example: 100)");
+        }
+        let stats_listen = match self.stats_listen.trim() {
+            "" => None,
+            v => match v.parse::<SocketAddr>() {
+                Ok(a) if a.ip().is_loopback() => Some(a),
+                Ok(_) => return err("stats_listen must be a loopback address such as 127.0.0.1:9090 (the stats are for the operator; put an authenticated proxy in front to read them remotely)"),
+                Err(_) => return err(format!("stats_listen: '{v}' is not an address with a port (example: 127.0.0.1:9090)")),
+            },
+        };
         Ok(Settings {
             listen,
             upstream,
@@ -399,6 +499,10 @@ impl FileConfig {
                 block_with_tiny_503,
                 max_tracked: self.max_tracked,
                 flood_mode,
+                log_only: self.log_only,
+                reserved_challenge: bandwidth_reserve
+                    .clone()
+                    .unwrap_or_else(|| ShieldConfig::default().reserved_challenge),
                 ..ShieldConfig::default()
             },
             secure_cookie: self.secure_cookie,
@@ -417,6 +521,9 @@ impl FileConfig {
             save_interval: Duration::from_secs(self.save_interval_s),
             crawler_dns: self.crawler_dns,
             crawler_ranges,
+            under_attack,
+            bandwidth_reserve,
+            stats_listen,
         })
     }
 }
@@ -541,6 +648,44 @@ mod tests {
     }
 
     #[test]
+    fn log_only_bandwidth_and_under_attack() {
+        let s = FileConfig::from_yaml(
+            "upstream: http://a:1\nlog_only: true\nchallenge_bandwidth_mbit: 100\nunder_attack: auto\nstats_listen: 127.0.0.1:9090",
+        )
+        .unwrap()
+        .validate()
+        .unwrap();
+        assert!(s.shield.log_only);
+        let bytes = crate::challenge_wire_bytes();
+        let want = 100.0 * 125_000.0 / bytes as f64;
+        let r = s.bandwidth_reserve.clone().unwrap();
+        assert!(
+            (r.rate_per_s - want).abs() < 1e-6,
+            "{} vs {want}",
+            r.rate_per_s
+        );
+        assert_eq!(
+            s.shield.reserved_challenge, r,
+            "tiered uses the same reserve"
+        );
+        assert!(matches!(
+            s.under_attack,
+            UnderAttack::Auto { engage_s: 120, .. }
+        ));
+        let d = FileConfig::from_yaml("upstream: http://a:1")
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert!(!d.shield.log_only);
+        assert_eq!(d.under_attack, UnderAttack::Off);
+        assert_eq!(
+            d.shield.reserved_challenge,
+            ShieldConfig::default().reserved_challenge
+        );
+        assert_eq!(reserve_for_bandwidth(8.0, 1000).rate_per_s, 1000.0);
+    }
+
+    #[test]
     fn plain_language_errors() {
         let e = FileConfig::from_yaml("upstreem: http://x\n").unwrap_err();
         assert!(e.0.contains("upstreem"), "{e}");
@@ -568,6 +713,14 @@ mod tests {
                 "could not read",
             ),
             ("upstream: http://a:1\nmax_connections_per_client: 0", "at least 1"),
+            ("upstream: http://a:1\nunder_attack: on", "needs challenge_bandwidth_mbit"),
+            ("upstream: http://a:1\nunder_attack: panic", "unknown"),
+            ("upstream: http://a:1\nchallenge_bandwidth_mbit: -1", "challenge_bandwidth_mbit"),
+            ("upstream: http://a:1\nstats_listen: 0.0.0.0:9090", "loopback"),
+            (
+                "upstream: http://a:1\nchallenge_bandwidth_mbit: 10\nunder_attack: auto\nunder_attack_release_ratio: 0.5",
+                "release below engage",
+            ),
         ];
         for (yaml, want) in cases {
             let e = FileConfig::from_yaml(yaml)

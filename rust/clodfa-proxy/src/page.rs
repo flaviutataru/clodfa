@@ -3,14 +3,20 @@
 //!
 //! The solver is the one in `shield/challenge.py` (`BROWSER_JS`), with a pure-JS SHA-256
 //! instead of `crypto.subtle`: browsers only expose `crypto.subtle` on HTTPS or localhost, and a
-//! synchronous hash is also much faster than one promise per attempt. The script is constant
-//! (the token travels in a data attribute), so the page can carry a strict CSP with the script's
-//! hash instead of `unsafe-inline`.
+//! synchronous hash is also much faster than one promise per attempt.
+//!
+//! The script is constant (the token travels in a data attribute), so it is served as a
+//! separate, content-addressed file, `/__clodfa/solver.<hash>.js`, cached by browsers for a
+//! year (`immutable`), with Subresource Integrity on the tag. The page itself is about 0.7 KB,
+//! so a challenge costs about 1 KB on the wire instead of 3.4 KB. A plain `/__clodfa/solver.js`
+//! (ETag, one day) exists for anyone linking to it by name.
 
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
 pub const VERIFY_PATH: &str = "/__clodfa/verify";
+/// The un-hashed name (revalidated with an ETag).
+pub const SOLVER_PLAIN_PATH: &str = "/__clodfa/solver.js";
 
 const SCRIPT: &str = r#"(function(){
 var K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
@@ -54,16 +60,48 @@ if(r.ok){location.reload();}else{fail();}},fail);}
 step();
 })();"#;
 
-/// Content-Security-Policy for the challenge page: only this exact script may run, and it may
-/// only talk to this origin.
-pub fn csp() -> &'static str {
-    static CSP: OnceLock<String> = OnceLock::new();
-    CSP.get_or_init(|| {
-        let hash = base64(&Sha256::digest(SCRIPT.as_bytes()));
-        format!(
-            "default-src 'none'; script-src 'sha256-{hash}'; connect-src 'self'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
-        )
+/// The solver script, served as a file.
+pub fn solver_js() -> &'static str {
+    SCRIPT
+}
+
+struct SolverMeta {
+    path: String,
+    etag: String,
+    integrity: String,
+}
+
+/// Only same-origin scripts (the tag also carries SRI), only same-origin fetches. Kept compact:
+/// every byte here is paid on each challenge.
+const CSP: &str = "default-src 'none';script-src 'self';connect-src 'self';style-src 'unsafe-inline';base-uri 'none';form-action 'none';frame-ancestors 'none'";
+
+fn meta() -> &'static SolverMeta {
+    static M: OnceLock<SolverMeta> = OnceLock::new();
+    M.get_or_init(|| {
+        let digest = Sha256::digest(SCRIPT.as_bytes());
+        let hexd: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let b64 = base64(&digest);
+        SolverMeta {
+            path: format!("/__clodfa/solver.{}.js", &hexd[..16]),
+            etag: format!("\"{}\"", &hexd[..32]),
+            integrity: format!("sha256-{b64}"),
+        }
     })
+}
+
+/// `/__clodfa/solver.<first 16 hex of its SHA-256>.js`: a new script gets a new name, so the
+/// old one can be cached forever.
+pub fn solver_path() -> &'static str {
+    &meta().path
+}
+
+pub fn solver_etag() -> &'static str {
+    &meta().etag
+}
+
+/// Content-Security-Policy for the challenge page.
+pub fn csp() -> &'static str {
+    CSP
 }
 
 fn base64(bytes: &[u8]) -> String {
@@ -95,15 +133,18 @@ pub fn challenge_page(token: &str) -> String {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '.')
         .collect();
     format!(
-        r#"<!doctype html>
-<html lang="en" data-t="{token}"><head><meta charset="utf-8"><meta name="robots" content="noindex">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>One moment</title></head>
-<body style="font:16px/1.5 system-ui,sans-serif;max-width:32em;margin:15vh auto;padding:0 1em;text-align:center">
-<p id="m">Checking your browser, this takes about a second&hellip;</p>
-<noscript><p>This site checks that visitors use a web browser. Please enable JavaScript and reload the page.</p></noscript>
-<script>{SCRIPT}</script>
-</body></html>
-"#
+        concat!(
+            r#"<!doctype html><html lang="en" data-t="{token}"><meta charset="utf-8">"#,
+            r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#,
+            r#"<title>One moment</title><script src="{src}" integrity="{sri}" defer></script>"#,
+            r#"<body style="font:16px/1.5 system-ui;text-align:center;margin:20vh 1em">"#,
+            r#"<p id="m">Checking your browser, this takes about a second&hellip;</p>"#,
+            r#"<noscript>This site checks that visitors use a web browser. Please enable JavaScript and reload.</noscript>"#,
+            "\n"
+        ),
+        token = token,
+        src = solver_path(),
+        sri = meta().integrity,
     )
 }
 
@@ -124,9 +165,13 @@ mod tests {
     fn page_embeds_token_and_hashed_script() {
         let p = challenge_page("1700.8.abcdef.0123\"><script>");
         assert!(p.contains(r#"data-t="1700.8.abcdef.0123script""#));
-        assert!(p.contains(SCRIPT));
+        assert!(!p.contains(SCRIPT), "solver served separately");
+        assert!(p.contains(solver_path()) && p.contains("integrity=\"sha256-"));
         assert!(SCRIPT.contains(VERIFY_PATH));
-        assert!(csp().contains("script-src 'sha256-"));
+        assert!(csp().contains("script-src 'self';"));
+        assert!(solver_path().starts_with("/__clodfa/solver.") && solver_path().ends_with(".js"));
+        assert_eq!(solver_path().len(), "/__clodfa/solver..js".len() + 16);
+        assert!(p.len() < 800, "page body {} bytes", p.len());
         assert!(csp().contains("connect-src 'self'"));
         assert!(!csp().contains("script-src 'unsafe-inline'"));
     }
