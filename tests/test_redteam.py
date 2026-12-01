@@ -132,10 +132,11 @@ class Weaknesses(unittest.TestCase):
         print(f"\n10 users behind one address, 1 h: {blocked} of {sent} requests blocked")
         self.assertLess(blocked / sent, 0.05)
 
-    @weakness("low: python accepts an IPv6 zone id, rust rejects it (reference/port mismatch)")
-    def test_zone_id_is_rejected_like_in_rust(self):
+    def test_zone_id_is_accepted_and_ignored_like_in_rust(self):
+        # Fixed on the Rust side (the Python reference was right): a zone id names the
+        # interface, not the client, so it is stripped and the client keeps one identity.
         s, _ = make()
-        self.assertEqual(s.decide("fe80::1%eth0").reason, "invalid client address")
+        self.assertNotEqual(s.decide("fe80::1%eth0").reason, "invalid client address")
 
 
 if __name__ == "__main__":

@@ -25,9 +25,9 @@ lets open requests finish (up to 10 s), then saves the shield state.
 **State** (`state_dir`, e.g. `/var/lib/clodfa`, created 0700): `secret` (HMAC key, 0600, created on first run, start-up
 refuses a group/world-readable or malformed one) and `shield.state` (bans, trust, breaker baseline). Loaded at start,
 saved every `save_interval_s` (60) and on shutdown; the tables are copied under the shield lock and written to disk
-outside it on a blocking thread. Without `state_dir` nothing is kept (a start-up note says so). **Do not deploy with a
-persistent secret until wall-clock token expiry lands** (review item R1): today a pass's expiry is measured in process
-uptime.
+outside it on a blocking thread. Without `state_dir` nothing is kept (a start-up note says so). Pass and
+challenge expiry are wall-clock times, so a pass keeps exactly its `pass_ttl_s` lifetime across restarts and dies on
+time, and a pass issued before a ban stops working.
 
 ## What happens to a connection
 
@@ -52,6 +52,7 @@ uptime.
      budget, no challenge, no strike or ban), within a shared pending budget (20/s, burst 100); beyond it, or with
      `crawler_dns: false`, it takes the normal path.
    - failed the check → an ordinary client (challenged like anyone else).
+   Pending claims use the shield's lower rate class for unverified non-browsers.
 1. **Client address**: the socket peer. `X-Forwarded-For` is read only when the peer is in `trusted_proxies`; the list
    is walked from the right, skipping trusted proxies, and the first untrusted address is the client. Entries a client
    wrote itself are never believed. IPv4-mapped IPv6 is treated as IPv4; the shield groups IPv6 by /64.

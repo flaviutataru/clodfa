@@ -214,3 +214,31 @@ fn async_style_verification_matches_the_blocking_one() {
     assert_eq!(st, Status::Impostor(0));
     assert_eq!(st.crawler_status(), CrawlerStatus::None);
 }
+
+#[test]
+fn pending_claim_uses_the_unverified_non_browser_rate_class() {
+    let cfg = ShieldConfig {
+        rate_per_s: 10.0,
+        burst: 40.0,
+        non_browser_factor: 0.5,
+        hierarchy: HierarchyConfig {
+            new_clients: None,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let clock = FakeClock::default();
+    clock.t.set(1_000_000_000);
+    let mut s = Shield::new(cfg, clock);
+    let passed = (0..60)
+        .filter(|_| {
+            s.decide(&req("198.51.100.20", CrawlerStatus::Pending))
+                .action
+                == Action::Scrub
+        })
+        .count();
+    assert_eq!(
+        passed, 20,
+        "half the burst, like any unverified non-browser"
+    );
+}

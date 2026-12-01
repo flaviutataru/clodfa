@@ -42,7 +42,23 @@ impl ClientKey {
     }
 
     /// Parse a bare address string. Ports, brackets and spaces are rejected: callers normalise.
+    /// An IPv6 zone id (`fe80::1%eth0`) is accepted and ignored, like the Python reference
+    /// does: the zone says which interface, not which client. Only a short, plain name or
+    /// number is accepted as a zone.
     pub fn parse(addr: &str) -> Result<Self, InvalidAddress> {
+        let addr = match addr.split_once('%') {
+            Some((ip, zone))
+                if !zone.is_empty()
+                    && zone.len() <= 32
+                    && zone.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
+                    })
+                    && ip.parse::<std::net::Ipv6Addr>().is_ok() =>
+            {
+                ip
+            }
+            _ => addr,
+        };
         addr.parse::<IpAddr>()
             .map(Self::from_ip)
             .map_err(|_| InvalidAddress)
@@ -73,6 +89,17 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.to_string(), "2001:db8:1:2::/64");
+    }
+
+    #[test]
+    fn zone_ids_are_stripped_like_python() {
+        let plain = ClientKey::parse("fe80::1").unwrap();
+        assert_eq!(ClientKey::parse("fe80::1%eth0").unwrap(), plain);
+        assert_eq!(ClientKey::parse("fe80::1%2").unwrap(), plain);
+        assert_eq!(
+            ClientKey::parse("fe80::1%eth0").unwrap().to_string(),
+            "fe80::/64"
+        );
     }
 
     #[test]
@@ -111,7 +138,18 @@ mod tests {
 
     #[test]
     fn invalid_rejected() {
-        for bad in ["", "1.2.3.4:80", "[::1]", "not-an-ip", " 1.2.3.4"] {
+        for bad in [
+            "",
+            "1.2.3.4:80",
+            "[::1]",
+            "not-an-ip",
+            " 1.2.3.4",
+            "1.2.3.4%eth0",
+            "fe80::1%",
+            "fe80::1%a b",
+            "fe80::1%eth0%1",
+            "%eth0",
+        ] {
             assert!(ClientKey::parse(bad).is_err(), "{bad}");
         }
     }

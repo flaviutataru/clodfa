@@ -124,30 +124,58 @@ impl Challenger {
     }
 
     pub fn issue_pass(&self, key: ClientKey, now_s: u64, ttl_s: u64) -> String {
-        let expires = now_s + ttl_s;
-        let rand = Self::rand_hex();
-        let sig = self.sign(&format!("pass|{key}|{expires}|{rand}"));
-        format!("{expires}.{rand}.{sig}")
+        self.issue_pass_epoch(key, now_s, ttl_s, 0)
     }
 
     pub fn verify_pass(&self, key: ClientKey, token: &str, now_s: u64) -> bool {
+        self.verify_pass_id(key, token, now_s, 0).is_some()
+    }
+
+    fn pass_payload(key: ClientKey, expires: u64, rand: &str, epoch: u32) -> String {
+        // Epoch 0 keeps the original payload, so passes without bans look as before.
+        if epoch == 0 {
+            format!("pass|{key}|{expires}|{rand}")
+        } else {
+            format!("pass|{key}|{expires}|{rand}|e{epoch}")
+        }
+    }
+
+    /// Like `issue_pass`, and bound to the client's ban count (`epoch`): when the client is
+    /// banned again its old passes stop verifying, even after the ban ends.
+    pub fn issue_pass_epoch(&self, key: ClientKey, now_s: u64, ttl_s: u64, epoch: u32) -> String {
+        let expires = now_s + ttl_s;
+        let rand = Self::rand_hex();
+        let sig = self.sign(&Self::pass_payload(key, expires, &rand, epoch));
+        format!("{expires}.{rand}.{sig}")
+    }
+
+    /// Verify a pass; on success returns its identity (a number derived from its signature),
+    /// which differs for every pass ever issued. `now_s` is Unix time.
+    pub fn verify_pass_id(
+        &self,
+        key: ClientKey,
+        token: &str,
+        now_s: u64,
+        epoch: u32,
+    ) -> Option<u64> {
         if !plain(token, 80) {
-            return false;
+            return None;
         }
         let parts: Vec<&str> = token.split('.').collect();
         if parts.len() != 3 {
-            return false;
+            return None;
         }
-        let Ok(expires) = parts[0].parse::<u64>() else {
-            return false;
-        };
+        let expires = parts[0].parse::<u64>().ok()?;
         if expires.to_string() != parts[0] || expires < now_s {
-            return false;
+            return None;
         }
-        ct_eq(
+        if !ct_eq(
             parts[2],
-            &self.sign(&format!("pass|{key}|{expires}|{}", parts[1])),
-        )
+            &self.sign(&Self::pass_payload(key, expires, parts[1], epoch)),
+        ) {
+            return None;
+        }
+        u64::from_str_radix(parts[2].get(..16)?, 16).ok()
     }
 }
 
@@ -224,5 +252,20 @@ mod tests {
             c.verify(k("192.0.2.1"), &t, &n, 1);
         }
         assert!(c.used.len() <= 50);
+    }
+
+    #[test]
+    fn pass_dies_with_a_new_ban_and_has_an_identity() {
+        let c = Challenger::new(None, 8, 120, 100);
+        let key = k("192.0.2.1");
+        let p = c.issue_pass_epoch(key, 0, 86_400, 0);
+        let id = c.verify_pass_id(key, &p, 5, 0).unwrap();
+        assert_eq!(c.verify_pass_id(key, &p, 6, 0), Some(id), "stable identity");
+        assert_eq!(c.verify_pass_id(key, &p, 5, 1), None, "banned since: dead");
+        let p2 = c.issue_pass_epoch(key, 0, 86_400, 1);
+        assert!(c.verify_pass_id(key, &p2, 5, 1).is_some());
+        assert_eq!(c.verify_pass_id(key, &p2, 5, 0), None);
+        let p3 = c.issue_pass_epoch(key, 0, 86_400, 0);
+        assert_ne!(c.verify_pass_id(key, &p3, 5, 0), Some(id));
     }
 }

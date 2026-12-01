@@ -19,4 +19,22 @@ cargo test
 cargo clippy --all-targets
 ```
 
-The HTTP front that calls `Shield::decide` is `../clodfa-proxy`. Next: a persistent shared secret and state, hierarchical IPv6 limits, then the eBPF/XDP fast path. See `docs/HANDOFF.md`.
+The HTTP front that calls `Shield::decide` is `../clodfa-proxy`. See `docs/HANDOFF.md` for what is next.
+
+## Flood modes and log-only
+
+`ShieldConfig::flood_mode` decides what brand-new clients get once the global new-client budget is empty:
+
+| Mode | New browser | New non-browser |
+|---|---|---|
+| `Shed` (default) | tiny 503 | tiny 503 |
+| `Tiered` | a challenge from `reserved_challenge` (default 50/s, burst 100), then 503 | tiny 503 |
+
+Clients that present a valid pass or a solved challenge are verified before any budget. The default stays `Shed` until measured results decide. In the proxy: `flood_mode: shed|tiered`.
+`ShieldConfig::log_only = true` counts group-limit, new-client and reserved-budget refusals in `ShieldStats` (`*_would_*`) without enforcing them.
+
+## Rules worth knowing
+
+- Token expiry is wall-clock (`Clock::unix_ms`); a pass carries the client's ban count, so a new ban kills older passes.
+- A valid pass is an identity with its own bucket; pass traffic never earns strikes; an address with 3 or more distinct valid passes in 10 minutes is never banned.
+- Unverified non-browsers get half the browser rate. High trust needs score 70, 7 days since the first check and 4 active days, and is counted against its own (4x) group buckets. With the trust breaker open, everyone has multiplier 1.

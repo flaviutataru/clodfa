@@ -13,6 +13,8 @@ rate: 10                # requests per second per client
 burst: 40               # short bursts above the rate
 pass_ttl_s: 86400       # pass cookie lifetime (one day)
 block_mode: tiny503     # tiny503 (SEO-safe "busy" page) or drop
+flood_mode: shed        # when the new-client budget is empty: shed (tiny 503 for every new client)
+                        # or tiered (new browsers still get a challenge from a small reserve)
 secure_cookie: false    # true when TLS is terminated in front of Clodfa
 
 header_read_timeout_s: 10

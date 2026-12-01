@@ -19,6 +19,6 @@ pub mod trust;
 
 pub use key::ClientKey;
 pub use shield::{
-    tiny_503, Action, CrawlerStatus, Decision, HierarchyConfig, LevelLimit, NewClientBudget,
-    Request, RestoreReport, Shield, ShieldConfig, ShieldStats,
+    tiny_503, Action, CrawlerStatus, Decision, FloodMode, HierarchyConfig, LevelLimit,
+    NewClientBudget, Request, RestoreReport, Shield, ShieldConfig, ShieldStats,
 };

@@ -216,8 +216,15 @@ async fn fake_googlebot_is_not_exempt() {
 async fn secret_and_state_survive_a_restart() {
     let dir = tmpdir("state");
     let up = dummy_upstream().await;
-    let yaml = format!("difficulty: 8\nstate_dir: {}", dir.join("st").display());
+    // A 2 s pass, so expiry can be observed.
+    let yaml = format!(
+        "difficulty: 8\npass_ttl_s: 2\nstate_dir: {}",
+        dir.join("st").display()
+    );
     let px = start_with(up, &yaml, None).await;
+    // Let the first process run a while: with uptime-based expiry (the old bug), its pass
+    // would then stay valid in a freshly started process long after the 2 s.
+    tokio::time::sleep(Duration::from_millis(3500)).await;
 
     let page = raw(px.addr, &get(BROWSER)).await;
     let start = page.find("data-t=\"").unwrap() + 8;
@@ -231,6 +238,7 @@ async fn secret_and_state_survive_a_restart() {
         ),
     )
     .await;
+    let issued = Instant::now();
     let cookie = ok
         .lines()
         .find_map(|l| l.strip_prefix("Set-Cookie: "))
@@ -253,11 +261,27 @@ async fn secret_and_state_survive_a_restart() {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    // A new process with the same folder: same secret, so the pass is still accepted.
+    // A new process with the same folder: same secret and wall-clock expiry, so the pass is
+    // still accepted within its lifetime...
     let px2 = start_with(up, &yaml, None).await;
-    let r = raw(px2.addr, &get(&format!("{BROWSER}Cookie: {cookie}\r\n"))).await;
+    let with_pass = get(&format!("{BROWSER}Cookie: {cookie}\r\n"));
+    let r = raw(px2.addr, &with_pass).await;
+    assert!(
+        issued.elapsed() < Duration::from_secs(2),
+        "test ran too slowly"
+    );
     assert!(r.starts_with("HTTP/1.1 200"), "{r}");
     assert_eq!(reason(&r), Some("valid pass"));
+
+    // ...and refused once it has expired by the wall clock, although this process has been
+    // up for less time than the first one had been when it issued the pass.
+    let wait = Duration::from_millis(4200).saturating_sub(issued.elapsed());
+    tokio::time::sleep(wait).await;
+    let r = raw(px2.addr, &with_pass).await;
+    assert!(
+        r.starts_with("HTTP/1.1 503") && r.contains("data-t="),
+        "expired pass gets a challenge: {r}"
+    );
 }
 
 #[tokio::test]

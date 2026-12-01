@@ -171,8 +171,8 @@ impl Proxy {
         let mut restore = None;
         if let Some(dir) = &cfg.state_dir {
             ensure_dir(dir)?;
-            // TODO(VERDICT item 1): pass and challenge expiry must be wall-clock based before
-            // a persistent secret is safe across restarts; landing on a parallel branch.
+            // Token expiry is wall-clock time (R1), so a pass keeps its exact lifetime across
+            // restarts and workers sharing this secret.
             let s = secret::load_or_create(&dir.join(SECRET_FILE)).map_err(|e| e.to_string())?;
             shield_cfg.secret = Some(s);
             state_file = Some(dir.join(STATE_FILE));
