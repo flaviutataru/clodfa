@@ -56,7 +56,6 @@ fn holds_sudden_strike_by_farmed_keys_trips_breaker() {
 // ---------------------------------------------------------------- current weaknesses
 
 #[test]
-#[ignore = "REDTEAM high: High trust is reachable in ~3 days with 25 requests, not ~7 days"]
 fn trust_takes_about_a_week_to_earn() {
     let mut s = shield(sim_cfg());
     let a = "10.2.0.1";
@@ -89,7 +88,6 @@ fn trust_takes_about_a_week_to_earn() {
 }
 
 #[test]
-#[ignore = "REDTEAM critical: a slow ramp teaches the breaker baseline any traffic level"]
 fn breaker_baseline_cannot_be_ramped_by_trusted_traffic() {
     // 1) Breaker alone: how long to make 1000x the calm traffic look normal?
     for (label, factor) in [
@@ -104,19 +102,22 @@ fn breaker_baseline_cannot_be_ramped_by_trusted_traffic() {
             t += MINUTE;
         }
         let calm = b.baseline().unwrap();
-        let mut minutes = 0;
-        loop {
+        // Three days of a patient ramp. Before the growth caps, 4.9x ramped the baseline 1000x
+        // in about 6 hours; now at most +20% per growth period (a day); three days can touch four periods.
+        let minutes = 3 * 24 * 60;
+        for _ in 0..minutes {
             let n = (b.baseline().unwrap() * factor) as u64;
             window(&mut b, t, n);
             t += MINUTE;
-            minutes += 1;
-            if n as f64 >= 1000.0 * calm || minutes > 100_000 {
-                break;
-            }
         }
+        let grown = b.baseline().unwrap() / calm;
         println!(
-            "breaker alone, {label}: 1000x calm traffic after {minutes} min, trips = {}",
+            "breaker alone, {label}: baseline {grown:.2}x calm after 3 days, trips = {}",
             b.trips
+        );
+        assert!(
+            grown <= 1.2f64.powi(4) * 1.01,
+            "{label}: baseline grew {grown:.2}x in 3 days"
         );
     }
 
@@ -178,7 +179,6 @@ fn breaker_baseline_cannot_be_ramped_by_trusted_traffic() {
 }
 
 #[test]
-#[ignore = "REDTEAM high: with the breaker open, farmed keys keep the 4x rate limit"]
 fn open_breaker_puts_everyone_back_to_normal_limits() {
     let mut s = shield(sim_cfg());
     let a = "10.4.0.1".to_string();
@@ -214,7 +214,6 @@ fn open_breaker_puts_everyone_back_to_normal_limits() {
 }
 
 #[test]
-#[ignore = "REDTEAM high: on a busy site the breaker trips at start-up and never closes again"]
 fn breaker_recovers_after_cold_start_on_busy_site() {
     // What a restart looks like once trust is persisted (task T2) but the baseline is not:
     // steady, perfectly normal trusted traffic of 1000 requests/minute from the first minute.
@@ -241,15 +240,15 @@ fn breaker_recovers_after_cold_start_on_busy_site() {
 }
 
 #[test]
-#[ignore = "REDTEAM medium: a pass issued before a ban works again the moment the ban ends"]
 fn ban_invalidates_passes_issued_before_it() {
     let mut s = shield(sim_cfg());
     let a = "10.5.0.1";
     let pass = get_pass(&mut s, a);
-    // Three bursts over the limit, 11 s apart: banned.
+    // Three pass-less bursts over the limit, 11 s apart: banned. (Traffic carrying a valid
+    // pass is throttled but never earns strikes, see `shared_address_*` tests.)
     for _ in 0..3 {
         for _ in 0..60 {
-            browser(&mut s, a, &pass);
+            bot(&mut s, a);
         }
         advance_ms(&s, 11 * SECOND);
     }
@@ -268,8 +267,9 @@ fn ban_invalidates_passes_issued_before_it() {
 }
 
 #[test]
-#[ignore = "REDTEAM medium: token expiry uses process uptime; breaks once the secret is shared"]
 fn pass_expiry_is_wall_clock_not_uptime() {
+    // Two machine clocks per worker: `t` (uptime, restarts at 0) and the wall clock.
+    const WALL: u64 = 1_800_000_000_000; // some Unix time in ms
     let secret = Some([7u8; 32]);
     let cfg = || ShieldConfig {
         secret,
@@ -278,26 +278,32 @@ fn pass_expiry_is_wall_clock_not_uptime() {
     // Worker A has been up 30 days and issues a 24 h pass.
     let mut a = shield(cfg());
     set(&a, 30 * DAY);
+    a.clock().set_wall_ms(WALL);
     let pass = get_pass(&mut a, "10.6.0.1");
-    // The server restarts (uptime clock back to zero). Ten days later the pass is long dead...
+    // The server restarts (uptime clock back to zero); it is now 10 days of wall time later.
     let mut b = shield(cfg());
-    set(&b, 10 * DAY);
+    set(&b, 5 * SECOND);
+    b.clock().set_wall_ms(WALL + 10 * DAY);
     let after_restart = browser(&mut b, "10.6.0.1", &pass);
-    // ...and the other way round: a young worker's pass is refused by an old worker at once.
+    // The other way round: a young worker's pass is accepted by a 30-day-old worker at once.
     let mut young = shield(cfg());
     set(&young, HOUR);
+    young.clock().set_wall_ms(WALL);
     let p2 = get_pass(&mut young, "10.6.0.2");
     let old_worker = browser(&mut a, "10.6.0.2", &p2);
+    // And a restart one hour later still honours the pass.
+    let mut c = shield(cfg());
+    set(&c, SECOND);
+    c.clock().set_wall_ms(WALL + HOUR);
+    let soon = browser(&mut c, "10.6.0.1", &pass);
     println!(
-        "24 h pass, 10 days after a restart: {} | fresh worker's pass on a 30-day-old worker: {}",
-        after_restart.reason, old_worker.reason
+        "24 h pass, 10 days after a restart: {} | young worker's pass on a 30-day-old worker: {} | restart after 1 h: {}",
+        after_restart.reason, old_worker.reason, soon.reason
     );
-    assert_ne!(
-        after_restart.reason, "valid pass",
-        "pass outlived its 24 h by days"
-    );
+    assert_ne!(after_restart.reason, "valid pass", "pass outlived its 24 h");
     assert_eq!(
         old_worker.reason, "valid pass",
         "workers reject each other's passes"
     );
+    assert_eq!(soon.reason, "valid pass", "a restart killed a live pass");
 }

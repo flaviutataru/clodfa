@@ -6,6 +6,16 @@ use std::time::Instant;
 /// Milliseconds on a monotonic clock.
 pub trait Clock {
     fn now_ms(&self) -> u64;
+
+    /// Wall-clock time, milliseconds since the Unix epoch. Used for everything that must mean
+    /// the same thing across restarts and between workers (token expiry). The monotonic
+    /// `now_ms` restarts at zero with the process and must not be used for that.
+    fn unix_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
 }
 
 pub struct MonotonicClock {
@@ -36,9 +46,16 @@ impl Clock for MonotonicClock {
 #[derive(Default)]
 pub struct FakeClock {
     pub t: Cell<u64>,
+    /// Wall clock of the fake machine. `None`: same as `t` (one timeline).
+    pub wall_ms: Cell<Option<u64>>,
 }
 
 impl FakeClock {
+    /// Give the fake machine its own wall clock, independent of the uptime clock `t`.
+    pub fn set_wall_ms(&self, ms: u64) {
+        self.wall_ms.set(Some(ms));
+    }
+
     pub fn advance_s(&self, s: u64) {
         self.t.set(self.t.get() + s * 1000);
     }
@@ -47,6 +64,10 @@ impl FakeClock {
 impl Clock for FakeClock {
     fn now_ms(&self) -> u64 {
         self.t.get()
+    }
+
+    fn unix_ms(&self) -> u64 {
+        self.wall_ms.get().unwrap_or_else(|| self.t.get())
     }
 }
 

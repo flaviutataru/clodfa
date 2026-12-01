@@ -78,7 +78,6 @@ fn holds_pass_is_bound_to_its_address_group() {
 // ---------------------------------------------------------------- current weaknesses
 
 #[test]
-#[ignore = "REDTEAM critical: no aggregate limit above the /64; one /48 passes 65536 x 10 req/s"]
 fn one_ipv6_48_is_bounded_in_aggregate() {
     let mut s = shield(sim_cfg());
     let n = 4096u64; // 1/16 of a /48, to keep the simulation short
@@ -110,7 +109,6 @@ fn one_ipv6_48_is_bounded_in_aggregate() {
 }
 
 #[test]
-#[ignore = "REDTEAM high: saying 'I am not a browser' skips the puzzle at the same rate limit"]
 fn skipping_the_puzzle_costs_something() {
     let mut s = shield(sim_cfg());
     let (honest, liar) = ("10.10.0.1", "10.10.0.2");
@@ -135,12 +133,19 @@ fn skipping_the_puzzle_costs_something() {
     );
 }
 
-/// Real users behind one carrier-grade NAT address. Every user holds a valid pass and loads
-/// one page (25 requests in a second) every ~45 s.
+/// Real users behind one carrier-grade NAT address. Every user solved the puzzle in their own
+/// browser (so each holds their own valid pass) and loads one page (25 requests in a second)
+/// every ~45 s. (The first version of this test gave all users one single shared pass, which
+/// models one cookie copied around, not distinct people.)
 fn cgnat(users: usize, seconds: u64) -> (u64, u64, Option<u64>) {
     let mut s = shield(sim_cfg());
     let addr = "100.64.0.1";
-    let pass = get_pass(&mut s, addr);
+    let passes: Vec<String> = (0..users)
+        .map(|_| {
+            advance_ms(&s, 500);
+            get_pass(&mut s, addr)
+        })
+        .collect();
     let mut rng = Lcg(users as u64);
     let t0 = now(&s);
     const TICK: u64 = 40;
@@ -158,7 +163,7 @@ fn cgnat(users: usize, seconds: u64) -> (u64, u64, Option<u64>) {
             if remaining[u] > 0 {
                 remaining[u] -= 1;
                 sent += 1;
-                let d = browser(&mut s, addr, &pass);
+                let d = browser(&mut s, addr, &passes[u]);
                 if !passed(&d) {
                     blocked += 1;
                     if d.reason.contains("banned") && first_ban.is_none() {
@@ -172,7 +177,6 @@ fn cgnat(users: usize, seconds: u64) -> (u64, u64, Option<u64>) {
 }
 
 #[test]
-#[ignore = "REDTEAM critical: real users sharing one address (CGNAT, office, school) get banned"]
 fn users_behind_one_shared_address_are_not_banned() {
     let mut worst = 0.0f64;
     let mut any_ban = false;

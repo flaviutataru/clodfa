@@ -2,7 +2,7 @@
 //!
 //! Every error is a plain-language sentence that says what is wrong and how to fix it.
 
-use clodfa_shield::ShieldConfig;
+use clodfa_shield::{FloodMode, ShieldConfig};
 use hyper::Uri;
 use serde::Deserialize;
 use std::fmt;
@@ -46,6 +46,10 @@ pub struct FileConfig {
     pub max_connections: usize,
     /// Clients tracked at most in each shield table (LRU-capped).
     pub max_tracked: usize,
+    /// What brand-new clients get when the new-client budget is empty during a flood:
+    /// `shed` (default: everyone new gets the tiny 503) or `tiered` (browsers still get a
+    /// challenge from a small reserved budget, bots get the 503).
+    pub flood_mode: String,
 }
 
 impl Default for FileConfig {
@@ -67,6 +71,7 @@ impl Default for FileConfig {
             upstream_timeout_s: 30,
             max_connections: 10_000,
             max_tracked: 500_000,
+            flood_mode: "shed".into(),
         }
     }
 }
@@ -270,6 +275,15 @@ impl FileConfig {
                 ))
             }
         };
+        let flood_mode = match self.flood_mode.trim() {
+            "shed" => FloodMode::Shed,
+            "tiered" => FloodMode::Tiered,
+            other => {
+                return err(format!(
+                    "flood_mode: '{other}' is unknown; use shed (default) or tiered"
+                ))
+            }
+        };
         if self.pass_ttl_s == 0 {
             return err("pass_ttl_s must be at least 1 second (86400 = one day)");
         }
@@ -302,6 +316,7 @@ impl FileConfig {
                 pass_ttl_s: self.pass_ttl_s,
                 block_with_tiny_503,
                 max_tracked: self.max_tracked,
+                flood_mode,
                 ..ShieldConfig::default()
             },
             secure_cookie: self.secure_cookie,
@@ -356,6 +371,21 @@ mod tests {
         assert_eq!(s.upstream.to_string(), "http://127.0.0.1:8000/");
         assert!(s.is_trusted_proxy(ip("10.9.9.9")));
         assert!(!s.shield.block_with_tiny_503);
+        assert_eq!(s.shield.flood_mode, FloodMode::Shed, "default stays shed");
+    }
+
+    #[test]
+    fn flood_mode_key() {
+        let s = FileConfig::from_yaml("upstream: http://a:1\nflood_mode: tiered\n")
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert_eq!(s.shield.flood_mode, FloodMode::Tiered);
+        let s = FileConfig::from_yaml("upstream: http://a:1\nflood_mode: shed\n")
+            .unwrap()
+            .validate()
+            .unwrap();
+        assert_eq!(s.shield.flood_mode, FloodMode::Shed);
     }
 
     #[test]
@@ -375,6 +405,7 @@ mod tests {
             ),
             ("upstream: http://a:1\ndifficulty: 99", "out of range"),
             ("upstream: http://a:1\nblock_mode: nuke", "unknown"),
+            ("upstream: http://a:1\nflood_mode: nuke", "flood_mode"),
             ("upstream: http://a:1\ntrusted_proxies: [nope]", "not an IP"),
         ];
         for (yaml, want) in cases {

@@ -81,11 +81,16 @@ pub fn get_pass(s: &mut Shield<FakeClock>, addr: &str) -> String {
     d2.pass_token.unwrap()
 }
 
-/// The cheapest "polite" farming routine: 5 requests and 1 puzzle per key per day, 5 days.
+/// The cheapest "polite" farming routine: 5 requests and 1 puzzle per key per day, 8 days
+/// (High needs 7 days since the first check since the review fixes; it was 5 before).
 /// Leaves every key at High trust and the clock 5 days later.
 pub fn farm_high(s: &mut Shield<FakeClock>, addrs: &[String]) {
-    for _day in 0..5 {
+    for _day in 0..8 {
         for a in addrs {
+            // Once a key is High it gets the fast lane without a puzzle: nothing to solve.
+            if bot(s, a).action == Action::Direct {
+                continue;
+            }
             let pass = get_pass(s, a);
             for _ in 0..3 {
                 browser(s, a, &pass);
