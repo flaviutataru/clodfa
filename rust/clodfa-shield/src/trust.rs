@@ -36,6 +36,11 @@ pub struct TrustConfig {
     pub base_ban_ms: u64,
     pub max_ban_ms: u64,
     pub max_records: usize,
+    /// High (the fast lane) needs a score of `high_at` AND at least this much time since the
+    /// first good check (the Python reference's 7 days)...
+    pub high_min_age_ms: u64,
+    /// ...AND good checks on at least this many different days.
+    pub high_min_active_days: u32,
 }
 
 impl Default for TrustConfig {
@@ -50,6 +55,8 @@ impl Default for TrustConfig {
             base_ban_ms: 3_600_000,
             max_ban_ms: 7 * DAY,
             max_records: 500_000,
+            high_min_age_ms: 7 * DAY,
+            high_min_active_days: 4,
         }
     }
 }
@@ -63,9 +70,17 @@ pub struct TrustEntry {
     pub gained_today: f64,
     pub ban_remaining_ms: u64,
     pub bans: u32,
+    pub age_ms: u64,
+    pub active_days: u32,
 }
 
 struct Record {
+    /// Age of the record at `ref_ms` (the clock restarts at 0 with the process, so the age is
+    /// kept as a base plus the time elapsed since the reference point).
+    age_base_ms: u64,
+    ref_ms: u64,
+    active_days: u32,
+    last_active_day: u64,
     score: f64,
     last_seen_ms: u64,
     day: u64,
@@ -97,10 +112,17 @@ impl TrustStore {
         }
     }
 
-    fn level(&self, score: f64) -> Level {
-        if score >= self.cfg.high_at {
+    fn level(cfg: &TrustConfig, r: &Record, now_ms: u64) -> Level {
+        let score = r.score;
+        let age = r
+            .age_base_ms
+            .saturating_add(now_ms.saturating_sub(r.ref_ms));
+        if score >= cfg.high_at
+            && age >= cfg.high_min_age_ms
+            && r.active_days >= cfg.high_min_active_days
+        {
             Level::High
-        } else if score >= self.cfg.medium_at {
+        } else if score >= cfg.medium_at {
             Level::Medium
         } else if score > 0.0 {
             Level::Low
@@ -118,8 +140,7 @@ impl TrustStore {
             Some(r) => {
                 Self::erode(&cfg, r, now_ms);
                 r.last_seen_ms = now_ms;
-                let s = r.score;
-                Standing::Trusted(self.level(s))
+                Standing::Trusted(Self::level(&cfg, r, now_ms))
             }
         }
     }
@@ -129,6 +150,10 @@ impl TrustStore {
         let cfg = self.cfg.clone();
         let day = now_ms / DAY;
         let r = self.records.get_or_insert_mut(key, || Record {
+            age_base_ms: 0,
+            ref_ms: now_ms,
+            active_days: 0,
+            last_active_day: u64::MAX,
             score: 0.0,
             last_seen_ms: now_ms,
             day,
@@ -143,6 +168,10 @@ impl TrustStore {
         if r.day != day {
             r.day = day;
             r.gained_today = 0.0;
+        }
+        if r.last_active_day != day {
+            r.last_active_day = day;
+            r.active_days = r.active_days.saturating_add(1);
         }
         let gain = cfg
             .gain_per_check
@@ -165,6 +194,10 @@ impl TrustStore {
     pub fn ban(&mut self, key: ClientKey, now_ms: u64) {
         let cfg = self.cfg.clone();
         let r = self.records.get_or_insert_mut(key, || Record {
+            age_base_ms: 0,
+            ref_ms: now_ms,
+            active_days: 0,
+            last_active_day: u64::MAX,
             score: 0.0,
             last_seen_ms: now_ms,
             day: now_ms / DAY,
@@ -177,6 +210,15 @@ impl TrustStore {
         r.banned_until_ms = now_ms + cfg.base_ban_ms.saturating_mul(factor).min(cfg.max_ban_ms);
         r.score = 0.0;
         r.last_seen_ms = now_ms;
+        // A ban revokes everything: the 7 days start again.
+        r.age_base_ms = 0;
+        r.ref_ms = now_ms;
+        r.active_days = 0;
+    }
+
+    /// How many times this client has been banned (0 if unknown). Does not touch recency.
+    pub fn ban_count(&self, key: ClientKey) -> u32 {
+        self.records.peek(&key).map_or(0, |r| r.bans)
     }
 
     /// Does this client have a record (a past check passed, or abuse)? Does not touch recency
@@ -204,6 +246,10 @@ impl TrustStore {
                     gained_today: r.gained_today,
                     ban_remaining_ms,
                     bans: r.bans,
+                    age_ms: r
+                        .age_base_ms
+                        .saturating_add(now_ms.saturating_sub(r.ref_ms)),
+                    active_days: r.active_days,
                 })
             })
             .collect();
@@ -219,6 +265,10 @@ impl TrustStore {
         let cfg = self.cfg.clone();
         for e in entries {
             let mut r = Record {
+                age_base_ms: e.age_ms.saturating_add(downtime_ms),
+                ref_ms: now_ms,
+                active_days: e.active_days,
+                last_active_day: u64::MAX,
                 score: if e.score.is_finite() {
                     e.score.clamp(0.0, 100.0)
                 } else {
@@ -288,7 +338,7 @@ mod tests {
         }
         assert_eq!(t.standing(k(), 0), Standing::Trusted(Level::Low));
         let mut now = 0;
-        for _ in 0..6 {
+        for _ in 0..8 {
             now += DAY;
             for _ in 0..10 {
                 t.reward(k(), now);
@@ -389,6 +439,8 @@ mod tests {
                 gained_today: 0.0,
                 ban_remaining_ms: 2000,
                 bans: 1,
+                age_ms: 8 * DAY,
+                active_days: 8,
             },
             TrustEntry {
                 key: evil,
@@ -397,6 +449,8 @@ mod tests {
                 gained_today: f64::INFINITY,
                 ban_remaining_ms: u64::MAX,
                 bans: 1,
+                age_ms: 8 * DAY,
+                active_days: 8,
             },
         ];
         t.import(&entries, 0, 5000); // downtime longer than the ban
@@ -415,6 +469,8 @@ mod tests {
             gained_today: 0.0,
             ban_remaining_ms: 0,
             bans: 0,
+            age_ms: 8 * DAY,
+            active_days: 8,
         };
         t.import(&[e], 0, 30 * DAY);
         assert_ne!(t.standing(key, 0), Standing::Trusted(Level::High));
@@ -434,10 +490,62 @@ mod tests {
                 gained_today: 0.0,
                 ban_remaining_ms: 0,
                 bans: 0,
+                age_ms: 8 * DAY,
+                active_days: 8,
             })
             .collect();
         t.import(&entries, 0, 0);
         assert_eq!(t.len(), 5);
         assert!(t.contains(ClientKey::V4(99)), "most recent kept");
+    }
+
+    #[test]
+    fn high_needs_seven_days_and_several_active_days() {
+        let mut t = TrustStore::new(TrustConfig::default());
+        // Fastest possible climb: the daily cap gives the score in 5 days, but not the age.
+        let mut now = 10 * DAY;
+        for _ in 0..5 {
+            for _ in 0..10 {
+                t.reward(k(), now);
+            }
+            now += DAY;
+        }
+        assert_eq!(t.standing(k(), now), Standing::Trusted(Level::Medium));
+        now += 3 * DAY; // 8 days since the first check, still active every... no: idle days
+        for _ in 0..10 {
+            t.reward(k(), now);
+        }
+        assert_eq!(t.standing(k(), now), Standing::Trusted(Level::High));
+        // A client with a high score but activity on only 2 days never gets High.
+        let k2 = ClientKey::parse("192.0.2.9").unwrap();
+        let mut t2 = TrustStore::new(TrustConfig {
+            max_gain_per_day: 100.0,
+            gain_per_check: 50.0,
+            ..Default::default()
+        });
+        t2.reward(k2, 0);
+        t2.reward(k2, 0);
+        t2.reward(k2, 8 * DAY);
+        assert_eq!(t2.standing(k2, 8 * DAY), Standing::Trusted(Level::Medium));
+    }
+
+    #[test]
+    fn ban_restarts_the_clock() {
+        let mut t = TrustStore::new(TrustConfig::default());
+        let mut now = 0;
+        for _ in 0..9 {
+            for _ in 0..10 {
+                t.reward(k(), now);
+            }
+            now += DAY;
+        }
+        assert_eq!(t.standing(k(), now), Standing::Trusted(Level::High));
+        t.ban(k(), now);
+        now += 8 * DAY;
+        for _ in 0..10 {
+            t.reward(k(), now);
+        }
+        assert_ne!(t.standing(k(), now), Standing::Trusted(Level::High));
+        assert_eq!(t.ban_count(k()), 1);
     }
 }

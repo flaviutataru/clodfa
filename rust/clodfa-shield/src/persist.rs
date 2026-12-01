@@ -4,15 +4,16 @@
 //! breaker's calm-period baseline. What is not: rate-limit buckets, strikes, replay tables
 //! (all short-lived by nature), expired bans and zero-score records (they carry nothing).
 //!
-//! Format (version 1) is a small line-based text file, hand-written so the crate needs no
+//! Format (version 2; version 1 files, which lack age and active days, are treated as old and
+//! ignored) is a small line-based text file, hand-written so the crate needs no
 //! serde/bincode dependency in the part of the code that faces the internet, and so an admin
 //! can read it:
 //!
 //! ```text
-//! CLODFA-STATE 1
+//! CLODFA-STATE 2
 //! saved <unix ms>
 //! breaker <baseline | ->
-//! t <4|6>:<group value> <score> <idle ms> <gained today> <ban remaining ms> <bans>
+//! t <4|6>:<group value> <score> <idle ms> <gained today> <ban remaining ms> <bans> <age ms> <active days>
 //! ...
 //! end <number of t lines> <FNV-1a 64 of every byte above, hex>
 //! ```
@@ -38,7 +39,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 /// A snapshot bigger than this is not ours (500k records is about 50 MB).
 pub const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -115,7 +116,7 @@ pub fn encode(s: &StateSnapshot) -> String {
     for e in &s.trust {
         let _ = writeln!(
             out,
-            "t {} {} {} {} {} {}",
+            "t {} {} {} {} {} {} {} {}",
             key_str(e.key),
             if e.score.is_finite() { e.score } else { 0.0 },
             e.idle_ms,
@@ -125,7 +126,9 @@ pub fn encode(s: &StateSnapshot) -> String {
                 0.0
             },
             e.ban_remaining_ms,
-            e.bans
+            e.bans,
+            e.age_ms,
+            e.active_days
         );
     }
     let sum = fnv1a64(out.as_bytes());
@@ -196,6 +199,8 @@ pub fn decode(text: &str) -> Result<StateSnapshot, DecodeError> {
                 let gained: f64 = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
                 let ban_remaining_ms = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
                 let bans = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                let age_ms = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
+                let active_days = f.next().and_then(|v| v.parse().ok()).ok_or_else(bad)?;
                 if f.next().is_some() || !score.is_finite() || !gained.is_finite() {
                     return Err(bad());
                 }
@@ -206,6 +211,8 @@ pub fn decode(text: &str) -> Result<StateSnapshot, DecodeError> {
                     gained_today: gained,
                     ban_remaining_ms,
                     bans,
+                    age_ms,
+                    active_days,
                 });
             }
             _ => return Err(bad()),
@@ -348,6 +355,8 @@ mod tests {
                     gained_today: 8.0,
                     ban_remaining_ms: 0,
                     bans: 0,
+                    age_ms: 9_000_000,
+                    active_days: 3,
                 },
                 TrustEntry {
                     key: ClientKey::V6Prefix(0x2001_0db8_0001_0002),
@@ -356,6 +365,8 @@ mod tests {
                     gained_today: 0.0,
                     ban_remaining_ms: 3_600_000,
                     bans: 3,
+                    age_ms: 0,
+                    active_days: 0,
                 },
             ],
         }
@@ -396,7 +407,7 @@ mod tests {
         assert_eq!(decode(""), Err(DecodeError::Empty));
         assert_eq!(decode("hello\n"), Err(DecodeError::BadHeader));
         assert!(matches!(
-            decode("CLODFA-STATE 2\nend 0 0\n"),
+            decode("CLODFA-STATE 9\nend 0 0\n"),
             Err(DecodeError::UnsupportedVersion(_))
         ));
         assert!(decode("\u{0}\u{1}\u{2}").is_err());
@@ -405,7 +416,7 @@ mod tests {
     #[test]
     fn hostile_numbers_rejected() {
         // A correct checksum over nonsense values must still be refused by the parser.
-        let body = "CLODFA-STATE 1\nsaved 1\nbreaker -\nt 4:1 NaN 0 0 0 0\n";
+        let body = "CLODFA-STATE 2\nsaved 1\nbreaker -\nt 4:1 NaN 0 0 0 0 0 0\n";
         let text = format!("{body}end 1 {:016x}\n", fnv1a64(body.as_bytes()));
         assert!(decode(&text).is_err());
     }

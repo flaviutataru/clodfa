@@ -5,7 +5,7 @@
 //! traffic jumps far above the baseline, the breaker opens: everyone goes back through the normal
 //! checks. It closes again after a calm cool-down.
 
-use crate::clock::MINUTE;
+use crate::clock::{DAY, MINUTE};
 
 #[derive(Debug, Clone)]
 pub struct BreakerConfig {
@@ -18,6 +18,12 @@ pub struct BreakerConfig {
     pub cooldown_ms: u64,
     /// Baseline smoothing (exponential moving average weight of a new window).
     pub alpha: f64,
+    /// One window can teach at most this multiple of the current baseline, however much
+    /// traffic it carried: a slow ramp can't pull the baseline up fast.
+    pub window_growth_cap: f64,
+    /// The baseline can rise at most by this fraction over `growth_period_ms` (a day).
+    pub daily_growth_cap: f64,
+    pub growth_period_ms: u64,
 }
 
 impl Default for BreakerConfig {
@@ -28,6 +34,9 @@ impl Default for BreakerConfig {
             window_ms: MINUTE,
             cooldown_ms: 10 * MINUTE,
             alpha: 0.05,
+            window_growth_cap: 1.5,
+            daily_growth_cap: 0.20,
+            growth_period_ms: DAY,
         }
     }
 }
@@ -38,6 +47,9 @@ pub struct TrustBreaker {
     started: bool,
     count: u64,
     baseline: Option<f64>,
+    /// Baseline at the start of the current growth period, and when it started.
+    period_start_ms: u64,
+    period_baseline: Option<f64>,
     open_until_ms: Option<u64>,
     pub trips: u64,
 }
@@ -50,6 +62,8 @@ impl TrustBreaker {
             started: false,
             count: 0,
             baseline: None,
+            period_start_ms: 0,
+            period_baseline: None,
             open_until_ms: None,
             trips: 0,
         }
@@ -86,11 +100,28 @@ impl TrustBreaker {
         let n = self.count as f64;
         match self.open_until_ms {
             None => {
-                // calm: learn
-                self.baseline = Some(match self.baseline {
+                // calm: learn, but slowly (growth caps, see `BreakerConfig`)
+                if now_ms.saturating_sub(self.period_start_ms) >= self.cfg.growth_period_ms
+                    || self.period_baseline.is_none()
+                {
+                    self.period_start_ms = now_ms;
+                    self.period_baseline = self.baseline;
+                }
+                let learned = match self.baseline {
                     None => n,
-                    Some(b) => b * (1.0 - self.cfg.alpha) + n * self.cfg.alpha,
-                });
+                    Some(b) => {
+                        let n = n.min(b * self.cfg.window_growth_cap);
+                        let mut v = b * (1.0 - self.cfg.alpha) + n * self.cfg.alpha;
+                        if let Some(p) = self.period_baseline {
+                            v = v.min((p * (1.0 + self.cfg.daily_growth_cap)).max(b));
+                        }
+                        v
+                    }
+                };
+                self.baseline = Some(learned);
+                if self.period_baseline.is_none() {
+                    self.period_baseline = self.baseline;
+                }
             }
             Some(until) => {
                 let calm = self
@@ -118,6 +149,8 @@ impl TrustBreaker {
     /// itself starts closed: the baseline is what lets it trip right away after a restart.
     pub fn set_baseline(&mut self, baseline: Option<f64>) {
         self.baseline = baseline.filter(|b| b.is_finite() && *b >= 0.0);
+        self.period_baseline = self.baseline;
+        self.period_start_ms = 0;
     }
 }
 

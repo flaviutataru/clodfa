@@ -169,7 +169,7 @@ fn state_file_is_private_and_atomic_no_temp_left() {
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
     assert!(fs::read_to_string(&path)
         .unwrap()
-        .starts_with("CLODFA-STATE 1\n"));
+        .starts_with("CLODFA-STATE 2\n"));
 }
 
 #[test]

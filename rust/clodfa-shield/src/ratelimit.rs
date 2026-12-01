@@ -37,7 +37,7 @@ impl<K: Hash + Eq> RateLimiter<K> {
 
     /// `multiplier` raises the limit (trusted clients get a higher limit, never none).
     pub fn allow(&mut self, key: K, now_ms: u64, multiplier: f64) -> bool {
-        let burst = self.burst * multiplier;
+        let burst = (self.burst * multiplier).max(1.0); // a bucket can always hold one request
         let rate = self.rate_per_s * multiplier;
         let b = self.buckets.get_or_insert_mut(key, || Bucket {
             tokens: burst,
