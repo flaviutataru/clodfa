@@ -76,3 +76,26 @@ tie, and a tie goes to Shed.
   real browser, 20 ms for a bot).
 - Bot counts, rates and the visitor patience model are in the harness constants and are part of
   this pre-registration: changing them after seeing results requires a dated note here.
+
+## Amendment, 1 December 2026 (after the first Shed-only run, before any Tiered code or result existed)
+
+What happened: on the six scenarios above, Shed admitted 100% of real newcomers everywhere. The
+reason is a flaw in my scenario design, not a result about the modes: the "dumb" bots send 20
+requests per second, above their own limit, so they are banned within about 20 seconds and stop
+drawing on the new-client budget. The solving bots hold a trust record and never draw on it.
+So the budget is empty only for the first seconds of each flood, and the two modes cannot
+differ. The six scenarios never put the shield in the situation the question is about.
+
+Added, with the weights fixed here before running them:
+
+| Id | Scenario | Weight |
+|---|---|---|
+| polite | 3000 bots that never solve and send 8 req/s each (under their own limit, so never banned); half claim to be a browser | 20 |
+| polite-adaptive | Same, all claim to be a browser | 20 |
+
+Nothing else changes: same metrics, same weights per metric, same decision rule (rule 4 now also
+applies to `polite-adaptive`). The harness prints both overall scores: the original six, and
+all eight. I recommend deciding on all eight, because the original six do not exercise the
+decision; the owner may prefer the original six, in which case the result is a tie and Shed
+stays. This amendment was written knowing Shed's numbers on the original six and nothing about
+Tiered.

@@ -59,6 +59,7 @@ const PATIENCE_MS: [u64; 4] = [5_000, 15_000, 30_000, 60_000];
 const BROWSER_SOLVE_MS: u64 = 1000;
 const BOT_SOLVE_MS: u64 = 20;
 const DUMB_EVERY_MS: u64 = 50; // 20 req/s per bot: over its own limit, like a real dumb bot
+const POLITE_EVERY_MS: u64 = 125; // 8 req/s per bot: under its own limit, never banned
 const SOLVING_EVERY_MS: u64 = 100; // 10 req/s per bot: exactly at its own limit
 const LEAD_IN_S: u64 = 30;
 const TAIL_S: u64 = 120; // no new arrivals; lets the last visitors finish retrying
@@ -77,6 +78,10 @@ struct Scenario {
     solving_48s: usize,
     per_48: usize,
     all_claim_browser: bool,
+    /// Interval between two requests of a non-solving bot.
+    dumb_every_ms: u64,
+    /// Added by the dated amendment in FLOOD_BENCH_RULE.md (not in the original six).
+    amended: bool,
 }
 
 fn scenarios() -> Vec<Scenario> {
@@ -91,6 +96,8 @@ fn scenarios() -> Vec<Scenario> {
         solving_48s: 0,
         per_48: 125,
         all_claim_browser: false,
+        dumb_every_ms: DUMB_EVERY_MS,
+        amended: false,
     };
     vec![
         Scenario {
@@ -140,6 +147,27 @@ fn scenarios() -> Vec<Scenario> {
             solving_v4: 60,
             solving_48s: 1,
             per_48: 60,
+            ..base.clone()
+        },
+        // --- amendment of 1 Dec 2026 (see the rule file): bots that never solve but stay
+        // under their own rate limit, so they are never banned and keep draining the budget.
+        Scenario {
+            id: "polite",
+            weight: 20.0,
+            dumb_v4: 2000,
+            dumb_48s: 8,
+            dumb_every_ms: POLITE_EVERY_MS,
+            amended: true,
+            ..base.clone()
+        },
+        Scenario {
+            id: "polite-adaptive",
+            weight: 20.0,
+            dumb_v4: 2000,
+            dumb_48s: 8,
+            all_claim_browser: true,
+            dumb_every_ms: POLITE_EVERY_MS,
+            amended: true,
             ..base
         },
     ]
@@ -423,8 +451,8 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
                     m.challenges_window += in_window as u64;
                     m.challenges_to_bots += 1;
                 }
-                if now + DUMB_EVERY_MS < fe {
-                    push(&mut heap, now + DUMB_EVERY_MS, idx);
+                if now + sc.dumb_every_ms < fe {
+                    push(&mut heap, now + sc.dumb_every_ms, idx);
                 }
             }
             Kind::Solving => {
@@ -595,6 +623,8 @@ fn harness_discriminates_budget_on_from_off() {
 fn flood_mode_benchmark() {
     let modes = [Mode::Shed, Mode::Tiered, Mode::NoBudget];
     let mut overall = [0.0f64; 3];
+    let mut overall_orig = [0.0f64; 3];
+    let mut weight_orig = 0.0;
     let mut ran = [true; 3];
     let mut weight_sum = 0.0;
     let mut rule2_ok = true;
@@ -603,6 +633,9 @@ fn flood_mode_benchmark() {
     println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
     for sc in scenarios() {
         weight_sum += sc.weight;
+        if !sc.amended {
+            weight_orig += sc.weight;
+        }
         let mut origin = [0.0f64; 3];
         for (i, mode) in modes.iter().enumerate() {
             let Some(cfg) = configure(*mode) else {
@@ -612,6 +645,9 @@ fn flood_mode_benchmark() {
             let (m, wall) = run(&sc, cfg, 1);
             let s = score(&sc, &m);
             overall[i] += sc.weight * s.total;
+            if !sc.amended {
+                overall_orig[i] += sc.weight * s.total;
+            }
             origin[i] = bot_origin_per_s(&m);
             let med = m
                 .new_flood_median_ms
@@ -641,7 +677,12 @@ fn flood_mode_benchmark() {
     println!("\n{detail}");
     for (i, mode) in modes.iter().enumerate() {
         if ran[i] {
-            println!("OVERALL {:?}: {:.2}", mode, overall[i] / weight_sum);
+            println!(
+                "OVERALL {:?}: original six scenarios {:.2} | with the amendment {:.2}",
+                mode,
+                overall_orig[i] / weight_orig,
+                overall[i] / weight_sum
+            );
         } else {
             println!(
                 "OVERALL {:?}: not available in this build (see configure())",
@@ -651,8 +692,9 @@ fn flood_mode_benchmark() {
     }
     if ran[0] && ran[1] {
         let diff = (overall[1] - overall[0]) / weight_sum;
+        let diff_orig = (overall_orig[1] - overall_orig[0]) / weight_orig;
         println!(
-            "Tiered minus Shed = {diff:+.2} points; rule 2 (origin protection) {}. Rules 3 and 4: read the calm and adaptive rows.",
+            "Tiered minus Shed = {diff_orig:+.2} points (original six), {diff:+.2} (amended); rule 2 (origin protection) {}. Rules 3 and 4: read the calm and adaptive rows.",
             if rule2_ok { "holds" } else { "FAILS" }
         );
     }
