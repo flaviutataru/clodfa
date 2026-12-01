@@ -199,3 +199,25 @@ users), paced solving-flood eviction.
 - `Auto` may depend on signals this harness does not produce (connection counts, CPU). If it
   cannot be driven from `decide()` alone, I will say so rather than approximate it.
 - Wall-clock speed remains informational.
+
+## S.7 Corrections after the first validation run (1 December 2026, still before any S1-S7 code)
+
+I ran the extended harness once on the pre-S code (Shed, Tiered at 50, and Tiered with my own
+stand-in formula for the sized reserve). That run showed three defects in the harness and the
+rule. They are fixed here, before the implementations are merged or seen; the numbers of that
+first run are discarded.
+
+1. **Same-millisecond ordering bias (harness bug).** Real visitors were always processed first
+   within their millisecond, so they won every token of any budget refilling at 1000/s or
+   more. Requests in the same millisecond are now served in a seeded random order. This
+   slightly changes every scenario's numbers compared with round 3.
+2. **`polite-adaptive-x10` was too short.** 120 s of flood against 110 s of visitor patience:
+   nearly everyone got in after the flood ended. It now lasts 300 s.
+3. **H1 was impossible.** In the x10 scenario the tiny 503 alone is about 3.4 times a 100 Mbit
+   link, so Shed itself "broke" H1 and nothing could pass. H1 now reads: a challenger is out
+   if, in any scenario, its mean shield bytes exceed **both** 50% of the link **and** Shed's
+   mean in that scenario plus 10 points of link share (same for the peak second with 80%).
+   Shed is the floor and is exempt; where Shed alone exceeds the link, the report says so
+   ("this flood needs `block_mode: drop` or filtering upstream"), because no answer fits.
+
+Nothing else changes: candidates, weights, H2, H3, the 3-point margin and the gates stay.

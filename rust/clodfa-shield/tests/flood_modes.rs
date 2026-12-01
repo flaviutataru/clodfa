@@ -231,7 +231,7 @@ fn scenarios() -> Vec<Scenario> {
         Scenario {
             id: "polite-adaptive-x10",
             weight: 20.0,
-            flood_s: 120,
+            flood_s: 300,
             dumb_v4: 30_000,
             all_claim_browser: true,
             dumb_every_ms: POLITE_EVERY_MS,
@@ -336,7 +336,11 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
     let mut s = Shield::new(cfg, clock);
     let mut rng = Lcg(SEED);
     let mut actors: Vec<Actor> = Vec::new();
-    let mut heap: BinaryHeap<Reverse<(u64, u64, usize)>> = BinaryHeap::new();
+    let mut heap: BinaryHeap<Reverse<(u64, u64, u64, usize)>> = BinaryHeap::new();
+    // Requests landing in the same millisecond are served in a random (seeded) order. Without
+    // this, real visitors were always first in their millisecond and won every token of a
+    // budget that refills each millisecond (found in the first round S validation run).
+    let mut tie = Lcg(SEED ^ 0x71E);
     let mut seq = 0u64;
     let mut m = Metrics::default();
     let actor = |kind, addr: String| Actor {
@@ -387,7 +391,7 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
 
     let mut push = |heap: &mut BinaryHeap<_>, t: u64, idx: usize| {
         seq += 1;
-        heap.push(Reverse((t, seq, idx)));
+        heap.push(Reverse((t, tie.below(1 << 30), seq, idx)));
     };
     for i in 0..RETURNING {
         push(&mut heap, start + rng.below(RETURNING_PAGE_EVERY_MS), i);
@@ -479,7 +483,7 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
         n += 1;
     }
     let wall = Instant::now();
-    while let Some(Reverse((now, _, idx))) = heap.pop() {
+    while let Some(Reverse((now, _, _, idx))) = heap.pop() {
         if now >= end {
             break;
         }
@@ -894,6 +898,8 @@ fn flood_mode_benchmark() {
     let mut origin = vec![vec![0.0f64; all.len()]; rows.len()];
     let mut calm = vec![0.0f64; rows.len()];
     let mut h1 = vec![true; rows.len()];
+    // Shed's mean and peak link share per scenario (row 0), for the relative part of H1.
+    let mut shed_share = vec![(0.0f64, 0.0f64); all.len()];
     for (ri, row) in rows.iter().enumerate() {
         if configure(row.mode).is_none() {
             println!(
@@ -912,8 +918,20 @@ fn flood_mode_benchmark() {
             let (mb, _) = bytes_out(&m, BEFORE);
             let (ma, pa) = bytes_out(&m, AFTER);
             let (mean_pct, peak_pct) = (link_pct(ma, row.link_mbit), link_pct(pa, row.link_mbit));
-            if mean_pct > 50.0 || peak_pct > 80.0 {
-                h1[ri] = false;
+            if ri == 0 {
+                shed_share[si] = (mean_pct, peak_pct);
+                if mean_pct > 100.0 {
+                    println!("NOTE {}: Shed alone needs {:.0}% of the link; this flood needs block_mode: drop or filtering upstream", sc.id, mean_pct);
+                }
+            } else if row.full {
+                // Rule S.7 item 3. For the 1 Gbit row, Shed's share is rescaled to that link.
+                let k = LINK_SMALL_MBIT / row.link_mbit;
+                let (sm, sp) = (shed_share[si].0 * k, shed_share[si].1 * k);
+                if (mean_pct > 50.0 && mean_pct > sm + 10.0)
+                    || (peak_pct > 80.0 && peak_pct > sp + 10.0)
+                {
+                    h1[ri] = false;
+                }
             }
             origin[ri][si] = bot_origin_per_s(&m);
             if sc.id == "calm" {
