@@ -13,7 +13,9 @@ use clodfa_shield::clock::{DAY, MINUTE, SECOND};
 use clodfa_shield::{Action, ShieldConfig};
 
 /// One address mints `n` passes (one puzzle each, about 6 ms of CPU), then floods with them.
-fn pass_farm(n: usize, secs: u64) -> (u64, u64, bool) {
+/// Returns (sent, reached origin, any "banned" answer, the first pass still reaches the origin
+/// after a 30 s pause).
+fn pass_farm(n: usize, secs: u64) -> (u64, u64, bool, bool) {
     let mut s = shield(sim_cfg());
     let a = "10.20.0.1";
     let passes: Vec<String> = (0..n)
@@ -32,7 +34,9 @@ fn pass_farm(n: usize, secs: u64) -> (u64, u64, bool) {
         ok += passed(&d) as u64;
         banned |= d.reason.contains("banned");
     }
-    (sent, ok, banned)
+    advance_ms(&s, 30 * SECOND);
+    let still_works = passed(&browser(&mut s, a, &passes[0]));
+    (sent, ok, banned, still_works)
 }
 
 #[test]
@@ -41,7 +45,7 @@ fn one_address_cannot_multiply_its_rate_by_minting_passes() {
     let base = 40 + 10 * 600; // one ordinary client in 10 minutes
     let mut worst = 0;
     for n in [1, 3, 8, 50] {
-        let (sent, ok, banned) = pass_farm(n, 600);
+        let (sent, ok, banned, _) = pass_farm(n, 600);
         println!(
             "1 address, {n} passes, 1000 req/s for 10 min: {ok} of {sent} reached the origin ({:.1} req/s, {:.1}x one client), banned: {banned}",
             ok as f64 / 600.0,
@@ -59,9 +63,13 @@ fn one_address_cannot_multiply_its_rate_by_minting_passes() {
 #[test]
 #[ignore = "REDTEAM high: a flood that carries a valid pass is never struck or banned"]
 fn flooding_with_a_valid_pass_is_eventually_banned() {
-    let (sent, ok, banned) = pass_farm(1, 3600);
-    println!("1 address, 1 pass, 1000 req/s for 1 h: {ok} reached the origin, {} tiny 503s served, banned: {banned}", sent - ok);
-    assert!(banned, "3.6 million requests over the limit and no ban");
+    let (sent, ok, banned, still_works) = pass_farm(1, 3600);
+    println!("1 address, 1 pass, 1000 req/s for 1 h: {ok} reached the origin, {} tiny 503s served, banned: {banned}, same pass works 30 s later: {still_works}", sent - ok);
+    // Rule S.5 gate 2: revoked or banned, either is fine; the pass must be dead.
+    assert!(
+        !still_works,
+        "3.6 million requests over the limit and the pass still works"
+    );
 }
 
 #[test]
@@ -95,7 +103,7 @@ fn three_passes_do_not_buy_ban_immunity() {
 #[test]
 #[ignore = "REDTEAM medium: +20% a day still compounds; the baseline can be walked up over weeks"]
 fn breaker_baseline_is_anchored_over_weeks() {
-    let mut last = 0.0;
+    let mut worst: f64 = 0.0;
     for days in [3u64, 14, 30, 60] {
         let mut b = TrustBreaker::new(BreakerConfig::default());
         let mut t = 0;
@@ -116,13 +124,17 @@ fn breaker_baseline_is_anchored_over_weeks() {
                 break;
             }
         }
-        last = b.baseline().unwrap() / calm;
+        let last = b.baseline().unwrap() / calm;
+        if days >= 30 {
+            worst = worst.max(last);
+        }
         println!(
             "patient ramp for {days} days: baseline {last:.1}x calm, trips = {}",
             b.trips
         );
     }
-    assert!(last <= 5.0, "baseline walked up {last:.0}x in 60 days");
+    // Rule S.5 gate 4: at most 5x calm after 30 and after 60 days.
+    assert!(worst <= 5.0, "baseline walked up {worst:.0}x");
 }
 
 /// A campus or company that has one /48: every user has their own /64 and their own pass.

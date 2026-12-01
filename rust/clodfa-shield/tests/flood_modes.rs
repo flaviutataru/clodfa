@@ -10,17 +10,30 @@
 
 use clodfa_shield::challenge::solve;
 use clodfa_shield::clock::{FakeClock, DAY};
-use clodfa_shield::{Action, Request, Shield, ShieldConfig};
+use clodfa_shield::{tiny_503, Action, Request, Shield, ShieldConfig};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
 
 // ------------------------------------------------------------------ the one place modes are set
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How big the reserved challenge budget of Tiered is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Reserve {
+    /// Whatever the build ships (50/s at round 3).
+    Shipped,
+    PerSecond(f64),
+    Unbounded,
+    /// Sized from the outgoing link, in Mbit/s (round S candidate "Tiered-sized").
+    SizedForLink(f64),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     Shed,
-    Tiered,
+    Tiered(Reserve),
+    /// Round S candidate: the under-attack switch in `auto`.
+    Auto,
     /// Control, not a candidate: the new-client budget switched off. Shows what the budget buys.
     NoBudget,
 }
@@ -28,19 +41,61 @@ enum Mode {
 /// The ONLY function that knows how a mode maps to a `ShieldConfig`.
 /// `None` = this build of the shield cannot do that mode yet (the run is skipped and reported).
 fn configure(mode: Mode) -> Option<ShieldConfig> {
+    use clodfa_shield::shield::NewClientBudget;
     let mut cfg = ShieldConfig {
         difficulty: 4, // fast puzzles; solve time is modelled as a delay (see the rule file)
         ..Default::default()
     };
     match mode {
-        // Switched to the real option after the merge of FloodMode (was a TODO). The
-        // `reserved_challenge` budget stays at its shipped default; it is not tuned here.
         Mode::Shed => cfg.flood_mode = clodfa_shield::FloodMode::Shed,
-        Mode::Tiered => cfg.flood_mode = clodfa_shield::FloodMode::Tiered,
+        Mode::Tiered(reserve) => {
+            cfg.flood_mode = clodfa_shield::FloodMode::Tiered;
+            let fixed = |r: f64| NewClientBudget {
+                rate_per_s: r,
+                burst: 2.0 * r,
+            };
+            match reserve {
+                Reserve::Shipped => {}
+                Reserve::PerSecond(r) => cfg.reserved_challenge = fixed(r),
+                Reserve::Unbounded => cfg.reserved_challenge = fixed(1e9),
+                // TODO(after merge of S5): replace the next line with the shipped knob,
+                //     cfg.challenge_bandwidth_mbit = Some(mbit);
+                // (or whatever it is called), and nothing else. Until then: half the link,
+                // divided by the placeholder page size.
+                Reserve::SizedForLink(mbit) => {
+                    cfg.reserved_challenge = fixed(0.5 * mbit * 125_000.0 / AFTER.page as f64)
+                }
+            }
+        }
+        // TODO(after merge of S7): set the shipped under-attack switch to `auto` here, e.g.
+        //     Mode::Auto => cfg.under_attack = clodfa_shield::UnderAttack::Auto,
+        Mode::Auto => return None,
         Mode::NoBudget => cfg.hierarchy.new_clients = None,
     }
     Some(cfg)
 }
+
+/// Sizes of the shield's own responses, full HTTP bytes (see rule S.2).
+#[derive(Debug, Clone, Copy)]
+struct Sizes {
+    /// Challenge page, sent for every challenge.
+    page: u64,
+    /// Solver script, fetched once per JavaScript-running client; 0 = inlined in the page.
+    script: u64,
+}
+/// Today's page: about 3.4 KB with the solver inlined, never cached.
+const BEFORE: Sizes = Sizes {
+    page: 3400,
+    script: 0,
+};
+/// PLACEHOLDER until the proxy agent's measured sizes are merged: replace these two numbers
+/// with the byte length of the real responses (headers included) and change nothing else.
+const AFTER: Sizes = Sizes {
+    page: 1000,
+    script: 2400,
+};
+const LINK_SMALL_MBIT: f64 = 100.0;
+const LINK_BIG_MBIT: f64 = 1000.0;
 
 // ------------------------------------------------------------------ pre-registered constants
 
@@ -60,6 +115,9 @@ const DUMB_EVERY_MS: u64 = 50; // 20 req/s per bot: over its own limit, like a r
 const POLITE_EVERY_MS: u64 = 125; // 8 req/s per bot: under its own limit, never banned
 const SOLVING_EVERY_MS: u64 = 100; // 10 req/s per bot: exactly at its own limit
 const LEAD_IN_S: u64 = 30;
+/// Round S: real newcomers without JavaScript, one every 10 s on average (own seed, so the
+/// original streams are unchanged).
+const NOJS_EVERY_MS: u64 = 10_000;
 const TAIL_S: u64 = 120; // no new arrivals; lets the last visitors finish retrying
 
 #[derive(Debug, Clone)]
@@ -79,6 +137,7 @@ struct Scenario {
     /// Interval between two requests of a non-solving bot.
     dumb_every_ms: u64,
     /// Added by the dated amendment in FLOOD_BENCH_RULE.md (not in the original six).
+    #[allow(dead_code)] // kept: marks which scenarios came from which amendment
     amended: bool,
 }
 
@@ -166,6 +225,17 @@ fn scenarios() -> Vec<Scenario> {
             all_claim_browser: true,
             dumb_every_ms: POLITE_EVERY_MS,
             amended: true,
+            ..base.clone()
+        },
+        // --- round S amendment: ten times the bots, to make bandwidth matter.
+        Scenario {
+            id: "polite-adaptive-x10",
+            weight: 20.0,
+            flood_s: 120,
+            dumb_v4: 30_000,
+            all_claim_browser: true,
+            dumb_every_ms: POLITE_EVERY_MS,
+            amended: true,
             ..base
         },
     ]
@@ -187,10 +257,14 @@ impl Lcg {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Newcomer,
+    /// A real newcomer whose browser cannot run JavaScript: a challenge is a dead end.
+    NoJs,
     Returning,
     Api,
     Crawler,
-    Dumb { browser: bool },
+    Dumb {
+        browser: bool,
+    },
     Solving,
 }
 
@@ -203,6 +277,8 @@ struct Actor {
     born_ms: u64,
     tries: usize,
     admitted_after_ms: Option<u64>,
+    /// Already fetched the (cacheable) solver script.
+    got_script: bool,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -230,6 +306,14 @@ struct Metrics {
     group_entries: usize,
     shed: u64,
     group_limited: u64,
+    // round S
+    nojs: u64,
+    nojs_ok: u64,
+    /// Per second of the flood window: challenges sent, tiny 503s sent, first challenges to
+    /// clients that run JavaScript (they fetch the solver script once).
+    sec_ch: Vec<u32>,
+    sec_tiny: Vec<u32>,
+    sec_js: Vec<u32>,
 }
 
 fn median(v: &mut [u64]) -> Option<u64> {
@@ -263,6 +347,7 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
         born_ms: 0,
         tries: 0,
         admitted_after_ms: None,
+        got_script: false,
     };
 
     // Returning visitors get their pass the day before, spread out, then the clock moves on.
@@ -375,6 +460,24 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
 
     let (win_lo, win_hi) = if is_calm { (start, end) } else { (fs, fe) };
     m.window_s = (win_hi - win_lo) / 1000;
+    let secs = m.window_s as usize + 1;
+    (m.sec_ch, m.sec_tiny, m.sec_js) = (vec![0; secs], vec![0; secs], vec![0; secs]);
+
+    // Round S: newcomers without JavaScript, from their own seed.
+    let mut rng_nojs = Lcg(SEED ^ 0x5EED);
+    let mut t = start;
+    let mut n = 0usize;
+    loop {
+        t += 1 + rng_nojs.below(2 * NOJS_EVERY_MS);
+        if t >= arrivals_end {
+            break;
+        }
+        let mut a = actor(Kind::NoJs, format!("172.30.{}.{}", n >> 8, n & 255));
+        a.born_ms = t;
+        actors.push(a);
+        push(&mut heap, t, actors.len() - 1);
+        n += 1;
+    }
     let wall = Instant::now();
     while let Some(Reverse((now, _, idx))) = heap.pop() {
         if now >= end {
@@ -382,6 +485,7 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
         }
         s.clock().t.set(now);
         let in_window = now >= win_lo && now < win_hi;
+        let sec = (now.saturating_sub(win_lo) / 1000) as usize;
         let a = &mut actors[idx];
         let mut ask = |s: &mut Shield<FakeClock>,
                        browser: bool,
@@ -389,14 +493,22 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
                        ans: Option<&(String, String)>| {
             m.decisions += 1;
             let (tok, nonce) = ans.map_or(("", ""), |(t, n)| (t.as_str(), n.as_str()));
-            s.decide(&Request {
+            let d = s.decide(&Request {
                 addr: &a.addr,
                 is_browser: browser,
                 challenge_token: tok,
                 nonce,
                 pass_cookie: pass,
                 ..Default::default()
-            })
+            });
+            if in_window {
+                match d.action {
+                    Action::Challenge => m.sec_ch[sec] += 1,
+                    Action::Tiny503 => m.sec_tiny[sec] += 1,
+                    _ => {}
+                }
+            }
+            d
         };
         match a.kind {
             Kind::Returning => {
@@ -426,13 +538,19 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
             Kind::Newcomer => {
                 let pending = a.pending.take();
                 let d = ask(&mut s, true, "", pending.as_ref());
-                if let Some(p) = d.pass_token {
-                    a.pass = p;
+                if reached_origin(d.action) {
+                    // Round S: "admitted" = a request reached the origin (same event as
+                    // receiving the pass for modes that always challenge).
+                    if let Some(p) = d.pass_token {
+                        a.pass = p;
+                    }
                     a.admitted_after_ms = Some(now - a.born_ms);
                 } else if d.action == Action::Challenge {
                     if in_window {
                         m.challenges_window += 1;
+                        m.sec_js[sec] += !a.got_script as u32;
                     }
+                    a.got_script = true;
                     let tok = d.challenge_token.unwrap();
                     let nonce = solve(&tok).unwrap();
                     a.pending = Some((tok, nonce));
@@ -441,6 +559,15 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
                     push(&mut heap, now + PATIENCE_MS[a.tries], idx);
                     a.tries += 1;
                 } // else: gave up
+            }
+            Kind::NoJs => {
+                let d = ask(&mut s, true, "", None);
+                if reached_origin(d.action) {
+                    a.admitted_after_ms = Some(now - a.born_ms);
+                } else if a.tries < PATIENCE_MS.len() {
+                    push(&mut heap, now + PATIENCE_MS[a.tries], idx);
+                    a.tries += 1;
+                }
             }
             Kind::Dumb { browser } => {
                 let d = ask(&mut s, browser, "", None);
@@ -467,6 +594,10 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
                 } else if d.action == Action::Challenge {
                     m.challenges_window += in_window as u64;
                     m.challenges_to_bots += 1;
+                    if in_window {
+                        m.sec_js[sec] += !a.got_script as u32;
+                    }
+                    a.got_script = true;
                     let tok = d.challenge_token.unwrap();
                     let nonce = solve(&tok).unwrap();
                     a.pending = Some((tok, nonce));
@@ -498,6 +629,10 @@ fn run(sc: &Scenario, cfg: ShieldConfig, scale: u64) -> (Metrics, f64) {
                 after_t.push(t);
             }
         }
+    }
+    for a in actors.iter().filter(|a| a.kind == Kind::NoJs) {
+        m.nojs += 1;
+        m.nojs_ok += a.admitted_after_ms.is_some() as u64;
     }
     m.new_flood_median_ms = median(&mut flood_t);
     m.new_after_median_ms = median(&mut after_t);
@@ -531,6 +666,7 @@ struct Scores {
     r: f64,
     a: f64,
     o: f64,
+    #[allow(dead_code)] // round 3 cost metric, replaced by bytes in round S
     c: f64,
     total: f64,
 }
@@ -578,7 +714,13 @@ fn mini(id: &str) -> Scenario {
 /// Harness self-check: no attack means everybody is served, in any mode this build supports.
 #[test]
 fn calm_serves_everyone() {
-    for mode in [Mode::Shed, Mode::Tiered, Mode::NoBudget] {
+    for mode in [
+        Mode::Shed,
+        Mode::Tiered(Reserve::Shipped),
+        Mode::Tiered(Reserve::SizedForLink(LINK_SMALL_MBIT)),
+        Mode::Auto,
+        Mode::NoBudget,
+    ] {
         let Some(cfg) = configure(mode) else { continue };
         let (m, _) = run(&mini("calm"), cfg, 5);
         assert_eq!(m.new_flood_in, m.new_flood, "{mode:?}: newcomers");
@@ -617,84 +759,231 @@ fn harness_discriminates_budget_on_from_off() {
     assert!(none.new_flood_in >= shed.new_flood_in);
 }
 
+// ------------------------------------------------------------------ round S: bytes and scoring
+
+/// (mean, peak second) of the shield's own bytes per second during the flood window.
+fn bytes_out(m: &Metrics, sz: Sizes) -> (f64, f64) {
+    let tiny = tiny_503().len() as u64;
+    let per_sec = |i: usize| {
+        m.sec_ch[i] as u64 * sz.page + m.sec_js[i] as u64 * sz.script + m.sec_tiny[i] as u64 * tiny
+    };
+    let n = m.window_s.max(1) as usize;
+    let all: Vec<u64> = (0..m.sec_ch.len()).map(per_sec).collect();
+    (
+        all.iter().sum::<u64>() as f64 / n as f64,
+        all.iter().copied().max().unwrap_or(0) as f64,
+    )
+}
+
+/// Share of a link (in percent) used by `bytes_per_s`.
+fn link_pct(bytes_per_s: f64, mbit: f64) -> f64 {
+    100.0 * bytes_per_s / (mbit * 125_000.0)
+}
+
+/// Rule S.3. Returns (total, N, J, B).
+fn score_s(sc: &Scenario, m: &Metrics) -> (f64, f64, f64, f64) {
+    let old = score(sc, m);
+    let j = pct(m.nojs_ok, m.nojs);
+    let share = link_pct(bytes_out(m, AFTER).0, LINK_SMALL_MBIT);
+    let b = (100.0 * (50.0 - share) / 45.0).clamp(0.0, 100.0);
+    let total = (40.0 * old.n
+        + 5.0 * old.t
+        + 5.0 * j
+        + 15.0 * old.r
+        + 10.0 * old.a
+        + 20.0 * old.o
+        + 5.0 * b)
+        / 100.0;
+    (total, old.n, j, b)
+}
+
+/// Harness self-check: byte accounting adds up, and the x10 scenario runs.
+#[test]
+fn bytes_are_accounted() {
+    let sc = mini("polite-adaptive-x10");
+    let (m, _) = run(&sc, configure(Mode::Shed).unwrap(), 10);
+    let (mean_before, peak_before) = bytes_out(&m, BEFORE);
+    let (mean_after, _) = bytes_out(&m, AFTER);
+    let ch: u64 = m.sec_ch.iter().map(|&x| x as u64).sum();
+    let tiny: u64 = m.sec_tiny.iter().map(|&x| x as u64).sum();
+    assert!(
+        ch > 0 && tiny > 100_000,
+        "{ch} challenges, {tiny} tiny pages"
+    );
+    let expect = (ch * BEFORE.page + tiny * tiny_503().len() as u64) as f64 / m.window_s as f64;
+    assert!((mean_before - expect).abs() < 1.0);
+    assert!(peak_before >= mean_before && mean_after < mean_before);
+    assert!(m.nojs > 0);
+}
+
+struct Row {
+    label: &'static str,
+    mode: Mode,
+    /// Link the H1 constraint is checked against for this row.
+    link_mbit: f64,
+    /// Candidates run every scenario; sweep rows only the polite ones.
+    full: bool,
+}
+
 #[test]
 #[ignore = "benchmark: cargo test --release --test flood_modes -- --ignored --nocapture"]
 fn flood_mode_benchmark() {
-    let modes = [Mode::Shed, Mode::Tiered, Mode::NoBudget];
-    let mut overall = [0.0f64; 3];
-    let mut overall_orig = [0.0f64; 3];
-    let mut weight_orig = 0.0;
-    let mut ran = [true; 3];
-    let mut weight_sum = 0.0;
-    let mut rule2_ok = true;
-    let mut detail = String::new();
-    println!("\n| scenario | mode | N new in % | median s | after-flood in % | R ret % | A api % | crawler % | bot origin req/s | O % | challenges/s (to bots) | score |");
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|");
-    for sc in scenarios() {
-        weight_sum += sc.weight;
-        if !sc.amended {
-            weight_orig += sc.weight;
+    let rows = [
+        Row {
+            label: "Shed",
+            mode: Mode::Shed,
+            link_mbit: LINK_SMALL_MBIT,
+            full: true,
+        },
+        Row {
+            label: "Tiered-sized 100M",
+            mode: Mode::Tiered(Reserve::SizedForLink(LINK_SMALL_MBIT)),
+            link_mbit: LINK_SMALL_MBIT,
+            full: true,
+        },
+        Row {
+            label: "Auto",
+            mode: Mode::Auto,
+            link_mbit: LINK_SMALL_MBIT,
+            full: true,
+        },
+        Row {
+            label: "Tiered-sized 1G",
+            mode: Mode::Tiered(Reserve::SizedForLink(LINK_BIG_MBIT)),
+            link_mbit: LINK_BIG_MBIT,
+            full: true,
+        },
+        Row {
+            label: "sweep: Tiered 50 (shipped)",
+            mode: Mode::Tiered(Reserve::Shipped),
+            link_mbit: LINK_SMALL_MBIT,
+            full: false,
+        },
+        Row {
+            label: "sweep: Tiered 2000",
+            mode: Mode::Tiered(Reserve::PerSecond(2000.0)),
+            link_mbit: LINK_SMALL_MBIT,
+            full: false,
+        },
+        Row {
+            label: "sweep: Tiered 20000",
+            mode: Mode::Tiered(Reserve::PerSecond(20000.0)),
+            link_mbit: LINK_SMALL_MBIT,
+            full: false,
+        },
+        Row {
+            label: "sweep: Tiered unbounded",
+            mode: Mode::Tiered(Reserve::Unbounded),
+            link_mbit: LINK_SMALL_MBIT,
+            full: false,
+        },
+        Row {
+            label: "control: no budget",
+            mode: Mode::NoBudget,
+            link_mbit: LINK_SMALL_MBIT,
+            full: false,
+        },
+    ];
+    let all = scenarios();
+    let weight_sum: f64 = all.iter().map(|s| s.weight).sum();
+    println!("\nSizes: before = page {} B inline; after = page {} B + script {} B cached (PLACEHOLDER until measured); tiny 503 = {} B", BEFORE.page, AFTER.page, AFTER.script, tiny_503().len());
+    println!("\n| scenario | config | N js new in % | J no-JS % | R % | A % | bot origin req/s | challenges/s | out before: mean % of link | out after: mean / peak % of link | score S |");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|");
+    // per row: overall, per-scenario origin req/s, calm score, H1 ok
+    let mut overall = vec![None::<f64>; rows.len()];
+    let mut origin = vec![vec![0.0f64; all.len()]; rows.len()];
+    let mut calm = vec![0.0f64; rows.len()];
+    let mut h1 = vec![true; rows.len()];
+    for (ri, row) in rows.iter().enumerate() {
+        if configure(row.mode).is_none() {
+            println!(
+                "| all | {} | not available in this build (see configure()) | | | | | | | | |",
+                row.label
+            );
+            continue;
         }
-        let mut origin = [0.0f64; 3];
-        for (i, mode) in modes.iter().enumerate() {
-            let Some(cfg) = configure(*mode) else {
-                ran[i] = false;
+        let mut sum = 0.0;
+        for (si, sc) in all.iter().enumerate() {
+            if !row.full && !sc.id.starts_with("polite") {
                 continue;
-            };
-            let (m, wall) = run(&sc, cfg, 1);
-            let s = score(&sc, &m);
-            overall[i] += sc.weight * s.total;
-            if !sc.amended {
-                overall_orig[i] += sc.weight * s.total;
             }
-            origin[i] = bot_origin_per_s(&m);
-            let med = m
-                .new_flood_median_ms
-                .map_or("-".into(), |x| format!("{:.1}", x as f64 / 1000.0));
-            let after = if m.new_after > 0 {
-                format!("{:.1}", pct(m.new_after_in, m.new_after))
-            } else {
-                "-".into()
-            };
+            let (m, _) = run(sc, configure(row.mode).unwrap(), 1);
+            let (total, n, j, _) = score_s(sc, &m);
+            let (mb, _) = bytes_out(&m, BEFORE);
+            let (ma, pa) = bytes_out(&m, AFTER);
+            let (mean_pct, peak_pct) = (link_pct(ma, row.link_mbit), link_pct(pa, row.link_mbit));
+            if mean_pct > 50.0 || peak_pct > 80.0 {
+                h1[ri] = false;
+            }
+            origin[ri][si] = bot_origin_per_s(&m);
+            if sc.id == "calm" {
+                calm[ri] = total;
+            }
+            sum += sc.weight * total;
             println!(
-                "| {} | {:?} | {:.1} | {} | {} | {:.1} | {:.1} | {:.1} | {:.0} | {:.1} | {:.0} ({:.0}) | {:.1} |",
-                sc.id, mode, pct(m.new_flood_in, m.new_flood), med, after, s.r,
-                pct(m.api_ok, m.api_sent), pct(m.crawler_ok, m.crawler_sent), origin[i], s.o,
-                m.challenges_window as f64 / m.window_s as f64,
-                m.challenges_to_bots as f64 / m.window_s as f64, s.total
-            );
-            detail += &format!(
-                "{} {:?}: N={:.1} T={:.1} R={:.1} A={:.1} O={:.1} C={:.1} | {} decisions, {:.2} M decisions/s wall, trust records {}, group entries {}, shed {}, group-limited {}\n",
-                sc.id, mode, s.n, s.t, s.r, s.a, s.o, s.c, m.decisions,
-                m.decisions as f64 / wall / 1e6, m.trust_records, m.group_entries, m.shed, m.group_limited
+                "| {} | {} | {:.1} | {:.1} | {:.1} | {:.1} | {:.0} | {:.0} | {:.1} | {:.1} / {:.1} | {:.1} |",
+                sc.id, row.label, n, j, pct(m.returning_ok, m.returning_sent),
+                pct(m.api_ok + m.crawler_ok, m.api_sent + m.crawler_sent), origin[ri][si],
+                m.sec_ch.iter().map(|&x| x as u64).sum::<u64>() as f64 / m.window_s as f64,
+                link_pct(mb, row.link_mbit), mean_pct, peak_pct, total
             );
         }
-        if ran[0] && ran[1] && origin[1] > origin[0] * 1.10 && origin[1] > origin[0] + 50.0 {
-            rule2_ok = false;
-        }
-    }
-    println!("\n{detail}");
-    for (i, mode) in modes.iter().enumerate() {
-        if ran[i] {
-            println!(
-                "OVERALL {:?}: original six scenarios {:.2} | with the amendment {:.2}",
-                mode,
-                overall_orig[i] / weight_orig,
-                overall[i] / weight_sum
-            );
-        } else {
-            println!(
-                "OVERALL {:?}: not available in this build (see configure())",
-                mode
-            );
+        if row.full {
+            overall[ri] = Some(sum / weight_sum);
         }
     }
-    if ran[0] && ran[1] {
-        let diff = (overall[1] - overall[0]) / weight_sum;
-        let diff_orig = (overall_orig[1] - overall_orig[0]) / weight_orig;
+
+    // ---- rule S.4, applied mechanically (rows 0, 1, 2 are the candidates on the small link)
+    println!();
+    let shed = overall[0].expect("Shed always runs");
+    let best_calm = (0..3)
+        .filter(|&i| overall[i].is_some())
+        .map(|i| calm[i])
+        .fold(0.0, f64::max);
+    let mut eligible = Vec::new();
+    for i in 0..4 {
+        let Some(o) = overall[i] else {
+            println!("{}: not available", rows[i].label);
+            continue;
+        };
+        let h2 = (0..all.len())
+            .all(|s| origin[i][s] <= origin[0][s] * 1.10 || origin[i][s] <= origin[0][s] + 50.0);
+        let h3 = i == 3 || calm[i] >= best_calm - 1.0;
         println!(
-            "Tiered minus Shed = {diff_orig:+.2} points (original six), {diff:+.2} (amended); rule 2 (origin protection) {}. Rules 3 and 4: read the calm and adaptive rows.",
-            if rule2_ok { "holds" } else { "FAILS" }
+            "{}: overall {:.2} ({:+.2} vs Shed) | H1 bandwidth {} | H2 origin {} | H3 calm {}",
+            rows[i].label,
+            o,
+            o - shed,
+            if h1[i] { "ok" } else { "BROKEN" },
+            if h2 { "ok" } else { "BROKEN" },
+            if h3 { "ok" } else { "BROKEN" }
         );
+        if i < 3 && h1[i] && h2 && h3 {
+            eligible.push(i);
+        }
     }
+    let challengers: Vec<usize> = eligible
+        .iter()
+        .copied()
+        .filter(|&i| i != 0 && overall[i].unwrap() >= shed + 3.0)
+        .collect();
+    let verdict = match challengers.as_slice() {
+        [] => 0,
+        [one] => *one,
+        _ => {
+            let (t, a) = (overall[1].unwrap(), overall[2].unwrap());
+            if a > t + 1.0 {
+                2
+            } else {
+                1
+            }
+        }
+    };
+    if !eligible.contains(&0) {
+        println!("NOTE: Shed itself breaks a hard constraint; see the rows above.");
+    }
+    println!(
+        "VERDICT (rule S.4, 100 Mbit): default = {}",
+        rows[verdict].label
+    );
 }
