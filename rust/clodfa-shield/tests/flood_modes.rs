@@ -33,12 +33,10 @@ fn configure(mode: Mode) -> Option<ShieldConfig> {
         ..Default::default()
     };
     match mode {
-        Mode::Shed => {} // today's behaviour: every new client gets the tiny 503
-        // TODO(after merge of FloodMode): replace the next line with
-        //     Mode::Shed => cfg.flood_mode = clodfa_shield::FloodMode::Shed,
-        //     Mode::Tiered => cfg.flood_mode = clodfa_shield::FloodMode::Tiered,
-        // and keep `reserved_challenge` at its shipped default (do not tune it here).
-        Mode::Tiered => return None,
+        // Switched to the real option after the merge of FloodMode (was a TODO). The
+        // `reserved_challenge` budget stays at its shipped default; it is not tuned here.
+        Mode::Shed => cfg.flood_mode = clodfa_shield::FloodMode::Shed,
+        Mode::Tiered => cfg.flood_mode = clodfa_shield::FloodMode::Tiered,
         Mode::NoBudget => cfg.hierarchy.new_clients = None,
     }
     Some(cfg)
