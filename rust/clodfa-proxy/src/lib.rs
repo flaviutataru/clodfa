@@ -470,11 +470,25 @@ impl Proxy {
         )
     }
 
-    /// Handle one request. `Err(DropConnection)` closes the connection silently.
+    /// Expire the pass cookie (same attributes as when it was set).
+    fn clear_pass_cookie(&self, r: &mut Response<Body>, tls: bool) {
+        let secure = if tls { "; Secure" } else { "" };
+        let v = format!(
+            "{}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax{secure}",
+            client::PASS_COOKIE
+        );
+        if let Ok(v) = HeaderValue::from_str(&v) {
+            r.headers_mut().append(hyper::header::SET_COOKIE, v);
+        }
+    }
+
+    /// Handle one request. `conn_id` is unique per client connection (assigned at accept).
+    /// `Err(DropConnection)` closes the connection silently.
     pub async fn handle(
         &self,
         req: Request<Incoming>,
         peer: SocketAddr,
+        conn_id: u64,
     ) -> Result<Response<Body>, DropConnection> {
         let peer_ip: IpAddr = peer.ip();
         let ip = client::client_ip(peer_ip, req.headers(), &self.cfg);
@@ -484,7 +498,7 @@ impl Proxy {
 
         let path = req.uri().path();
         if path == page::VERIFY_PATH {
-            return self.verify(req, &addr, &pass, tls).await;
+            return self.verify(req, &addr, &pass, tls, conn_id).await;
         }
         if path == page::solver_path() || path == page::SOLVER_PLAIN_PATH {
             let hashed = path == page::solver_path();
@@ -498,27 +512,31 @@ impl Proxy {
             .unwrap_or("");
         let crawler = self.crawler_status(ip, ua);
         let browser = client::is_browser(req.method(), req.headers());
-        // HOOK(connection-id): once `Request` has a connection-id field (parallel branch),
-        // pass the per-connection id here so the shield can count passes per connection.
+        // The connection id lets the shield tell two people behind one address (two
+        // connections) from one client cycling minted passes on one connection.
         let d = self.decide(&ShieldRequest {
             addr: &addr,
             is_browser: browser,
             pass_cookie: &pass,
             crawler,
+            conn_id: Some(conn_id),
             ..Default::default()
         });
-        // HOOK(clear_pass): once `Decision::clear_pass` exists (pass revocation), add
-        // `Set-Cookie: clodfa_pass=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax` to the response
-        // when it is set (the browser then gets a fresh challenge).
-        match d.action {
-            Action::Direct | Action::Scrub => Ok(self.forward(req, peer_ip, tls, &d).await),
-            Action::Challenge => Ok(self.challenge(&d)),
-            Action::Tiny503 => Ok(tag(tiny_503_response(), Kind::Tiny503)),
+        let mut r = match d.action {
+            Action::Direct | Action::Scrub => self.forward(req, peer_ip, tls, &d).await,
+            Action::Challenge => self.challenge(&d),
+            Action::Tiny503 => tag(tiny_503_response(), Kind::Tiny503),
             Action::Drop => {
                 self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
-                Err(DropConnection)
+                return Err(DropConnection);
             }
+        };
+        // A revoked, forged or expired pass: expire the cookie so the browser stops sending
+        // it (with a challenge, it gets a fresh one right away).
+        if d.clear_pass {
+            self.clear_pass_cookie(&mut r, tls);
         }
+        Ok(r)
     }
 
     /// `POST /__clodfa/verify` with `token=…&nonce=…`: on success, set the pass cookie.
@@ -528,6 +546,7 @@ impl Proxy {
         addr: &str,
         pass: &str,
         tls: bool,
+        conn_id: u64,
     ) -> Result<Response<Body>, DropConnection> {
         if req.method() != Method::POST {
             let mut r = small(StatusCode::METHOD_NOT_ALLOWED, "text/plain", "POST only\n");
@@ -569,9 +588,12 @@ impl Proxy {
             challenge_token: &token,
             nonce: &nonce,
             pass_cookie: pass,
+            conn_id: Some(conn_id),
             ..Default::default()
         });
-        match d.action {
+        // A new pass replaces the cookie anyway; otherwise expire a dead one.
+        let clear = d.clear_pass && d.pass_token.is_none();
+        let r = match d.action {
             Action::Direct | Action::Scrub => {
                 let mut r = small(StatusCode::NO_CONTENT, "text/plain", "");
                 r.headers_mut().remove(CONTENT_LENGTH);
@@ -595,7 +617,13 @@ impl Proxy {
                 self.metrics.dropped.fetch_add(1, Ordering::Relaxed);
                 Err(DropConnection)
             }
-        }
+        };
+        r.map(|mut r| {
+            if clear {
+                self.clear_pass_cookie(&mut r, tls);
+            }
+            r
+        })
     }
 
     async fn forward(
@@ -882,6 +910,8 @@ impl Server {
         // Hard global cap (trusted proxies included); the guard adds per-address caps.
         let limit = Arc::new(Semaphore::new(cfg.max_connections));
         let graceful = GracefulShutdown::new();
+        // Per-connection id for the shield (passes seen per connection); never reused.
+        let mut next_conn: u64 = 0;
         tokio::pin!(shutdown);
         loop {
             let Ok(permit) = limit.clone().acquire_owned().await else {
@@ -921,6 +951,8 @@ impl Server {
                 }
             };
             let _ = stream.set_nodelay(true);
+            next_conn += 1;
+            let conn_id = next_conn;
             let phase = Phase::default();
             let sock = BudgetedIo::new(stream, phase.clone(), header_policy);
             let p = proxy.clone();
@@ -929,7 +961,7 @@ impl Server {
                 let phase = phase.clone();
                 async move {
                     phase.serving();
-                    let resp = p.handle(req, peer).await?;
+                    let resp = p.handle(req, peer, conn_id).await?;
                     let kind = resp
                         .extensions()
                         .get::<Kind>()

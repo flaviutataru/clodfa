@@ -129,7 +129,7 @@ connection guard have their own short locks.
 ## Tests
 
 ```bash
-cd rust && cargo test -p clodfa-proxy   # 17 unit + 20 end-to-end (dummy upstream, raw TCP, fake DNS)
+cd rust && cargo test -p clodfa-proxy   # 17 unit + 23 end-to-end (dummy upstream, raw TCP, fake DNS)
 ```
 
 End-to-end: browser challenged → solves (`challenge::solve`) → cookie → proxied; wrong answer and replay refused;
@@ -150,5 +150,7 @@ and checks it finds the same nonce as the Rust solver.
 TLS termination and HTTPS upstreams, HTTP/2 (`h2budget.rs` waits for it), WebSocket/`Upgrade` (stripped today),
 zero-downtime reload with listener hand-over, periodic refresh of crawler range files (loaded at start only; fetch
 them with a cron job and restart), Prometheus format and decision logs.
-Hooks for the parallel shield work are marked `HOOK(clear_pass)` (clear the cookie on a revoked pass) and
-`HOOK(connection-id)` (pass a per-connection id) in `Proxy::handle`.
+Pass revocation: when the shield sets `Decision::clear_pass` (revoked, forged, expired or pre-ban pass), the
+response also carries `Set-Cookie: clodfa_pass=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax` (`; Secure` as for the
+pass), so the browser drops it and solves a fresh challenge. Every request carries a per-connection id
+(`Request::conn_id`, a counter assigned at accept): two different passes on one connection count as minting.
